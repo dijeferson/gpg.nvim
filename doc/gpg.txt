@@ -96,9 +96,13 @@ allow_clipboard ~
     boolean (default: false)
     When false, the 'clipboard' option is disabled while you are inside an
     encrypted buffer, so yanking decrypted text does not leak it to the
-    system clipboard. The previous value is restored when you leave the
-    buffer. Explicit clipboard registers ("+/"*) still work. Set true to
-    keep your normal clipboard behaviour in encrypted buffers.
+    system clipboard (or clipboard managers that keep a history on disk).
+    The previous value is restored when you leave the buffer.
+
+    To copy something on purpose, use the clipboard register: "+y (or "*y).
+    The first time a plain y stays inside Neovim, a notification explains
+    this. Set true to keep your normal clipboard behaviour in encrypted
+    buffers.
 
                                                           *gpg-show_progress*
 show_progress ~

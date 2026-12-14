@@ -261,8 +261,11 @@ What the plugin does to keep plaintext off disk:
   environment. It is held in Neovim memory only if you set
   `passphrase.cache_ttl`
 - **System clipboard** is disabled inside encrypted buffers by default
-  (`allow_clipboard = false`) so yanks do not leak decrypted text to the OS
-  clipboard; set `allow_clipboard = true` to opt out
+  (`allow_clipboard = false`), so a plain `y` doesn't leak decrypted text
+  to the OS clipboard, or to clipboard managers that save their history to
+  disk. To copy something on purpose, use `"+y`. To keep your normal
+  clipboard behaviour, set `allow_clipboard = true`. The first time a plain
+  `y` stays inside Neovim, a notification explains this
 
 Things outside the plugin's control — be aware:
 

@@ -180,6 +180,28 @@ describe("gpg.nvim", function()
       vim.fn.delete(tmp)
     end)
 
+    it("explains once that a plain yank stayed inside Neovim", function()
+      vim.o.clipboard = "unnamedplus"
+      gpg.setup()
+      local messages = {}
+      local real_notify = vim.notify
+      vim.notify = function(msg)
+        table.insert(messages, msg)
+      end
+
+      local tmp = vim.fn.tempname() .. ".gpg"
+      pcall(vim.cmd, "edit " .. vim.fn.fnameescape(tmp))
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { "secret" })
+      vim.cmd("normal! yy")
+      vim.cmd("normal! yy")
+      vim.cmd('normal! "ayy') -- explicit register: no hint
+      vim.notify = real_notify
+
+      assert.equals(1, #messages)
+      assert.truthy(messages[1]:find('"+y', 1, true))
+      vim.fn.delete(tmp)
+    end)
+
     it("leaves the clipboard untouched when allow_clipboard = true", function()
       vim.o.clipboard = "unnamedplus"
       gpg.setup({ allow_clipboard = true })

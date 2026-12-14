@@ -82,6 +82,9 @@ local initialized = false
 -- currently overridden). Used to restore the user's setting on BufLeave.
 local saved_clipboard = nil
 
+-- The "your yank stayed inside Neovim" hint is shown once per session.
+local clipboard_hint_shown = false
+
 -- Cached encryption key id for the default recipient (resolved lazily).
 local cached_key_id = nil
 
@@ -1268,6 +1271,31 @@ local function setup_autocmds()
           vim.o.clipboard = saved_clipboard
           saved_clipboard = nil
         end
+      end,
+    })
+
+    -- If you normally yank straight to the system clipboard, a plain `y` in
+    -- an encrypted buffer silently doesn't. Say so once, and how to copy.
+    vim.api.nvim_create_autocmd("TextYankPost", {
+      group = group,
+      desc = "gpg.nvim: explain that yanks in encrypted buffers stay in Neovim",
+      callback = function()
+        local event = vim.v.event
+        if
+          clipboard_hint_shown
+          or saved_clipboard == nil -- not inside a protected buffer
+          or not saved_clipboard:find("unnamed", 1, true)
+          or event.operator ~= "y"
+          or event.regname ~= ""
+        then
+          return
+        end
+        clipboard_hint_shown = true
+        notify(
+          "Copied inside Neovim only: the system clipboard\n"
+            .. 'is off in encrypted buffers. Use "+y to copy\n'
+            .. "to it, or set allow_clipboard = true."
+        )
       end,
     })
   end
