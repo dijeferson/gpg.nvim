@@ -544,4 +544,272 @@ describe("gpg.nvim", function()
       end
     end)
   end)
+  describe("auto_encrypt", function()
+    -- Fake gpg: encrypt = "ENC:" .. stdin; decrypt strips the "ENC:" prefix
+    -- from the file (the last argument), so verification round-trips.
+    local ENCRYPT_DECRYPT = table.concat({
+      'case "$*" in',
+      "  *--decrypt*) for a; do f=$a; done; tail -c +5 \"$f\";;",
+      "  *--list-secret-keys*) ;;",
+      "  *) printf 'ENC:'; cat;;",
+      "esac",
+    }, "\n")
+
+    local dir, notes
+
+    local function setup_auto(gpg_body, extra)
+      gpg.setup(vim.tbl_deep_extend("force", {
+        gpg_binary_path = make_stub(gpg_body or ENCRYPT_DECRYPT),
+        show_progress = "none",
+        auto_encrypt = { patterns = { "*/autoenc-notes/*.md" } },
+      }, extra or {}))
+    end
+
+    local function edit(path)
+      vim.cmd("edit " .. vim.fn.fnameescape(path))
+      return vim.api.nvim_get_current_buf()
+    end
+
+    local function exists(path)
+      return vim.uv.fs_stat(path) ~= nil
+    end
+
+    before_each(function()
+      dir = vim.fn.tempname()
+      notes = dir .. "/autoenc-notes"
+      vim.fn.mkdir(notes, "p")
+    end)
+
+    after_each(function()
+      vim.cmd("silent! %bwipeout!")
+      vim.fn.delete(dir, "rf")
+    end)
+
+    it("protects a new note from the start and saves it only as .gpg", function()
+      setup_auto()
+      local buf = edit(notes .. "/alice.md")
+
+      assert.is_false(vim.bo[buf].swapfile)
+      assert.is_false(vim.bo[buf].undofile)
+      assert.is_true(vim.b[buf].gpg_protected_from_start)
+
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "# Alice", "notes" })
+      vim.cmd("silent write")
+
+      assert.is_false(exists(notes .. "/alice.md")) -- plaintext never written
+      assert.equals("ENC:# Alice\nnotes\n", table.concat(vim.fn.readfile(notes .. "/alice.md.gpg", "b"), "\n"))
+      assert.equals("rw-------", vim.fn.getfperm(notes .. "/alice.md.gpg"))
+      assert.truthy(vim.api.nvim_buf_get_name(buf):match("/alice%.md%.gpg$"))
+      assert.is_false(vim.bo[buf].modified)
+      for _, b in ipairs(vim.api.nvim_list_bufs()) do -- no placeholder buffer left
+        assert.is_nil(vim.api.nvim_buf_get_name(b):match("/alice%.md$"))
+      end
+    end)
+
+    it("keeps saving to the .gpg file after the first write", function()
+      setup_auto()
+      local buf = edit(notes .. "/alice.md")
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "v1" })
+      vim.cmd("silent write")
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "v2" })
+      vim.cmd("silent write")
+
+      assert.same({ "ENC:v2" }, vim.fn.readfile(notes .. "/alice.md.gpg"))
+      assert.is_false(exists(notes .. "/alice.md"))
+    end)
+
+    it("removes an existing plaintext file once the encrypted copy is verified", function()
+      vim.fn.writefile({ "from template" }, notes .. "/bob.md")
+      setup_auto()
+      local buf = edit(notes .. "/bob.md")
+      assert.same({ "from template" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+
+      vim.cmd("silent write")
+
+      assert.is_false(exists(notes .. "/bob.md"))
+      assert.same({ "ENC:from template" }, vim.fn.readfile(notes .. "/bob.md.gpg"))
+    end)
+
+    it("keeps the plaintext when the encrypted copy does not decrypt to the same text", function()
+      vim.fn.writefile({ "original" }, notes .. "/bob.md")
+      setup_auto(table.concat({
+        'case "$*" in',
+        "  *--decrypt*) echo something-else;;",
+        "  *) printf 'ENC:'; cat;;",
+        "esac",
+      }, "\n"))
+      edit(notes .. "/bob.md")
+
+      vim.cmd("silent write")
+
+      assert.same({ "original" }, vim.fn.readfile(notes .. "/bob.md"))
+      assert.is_true(exists(notes .. "/bob.md.gpg"))
+    end)
+
+    it("without a cached passphrase, removes plaintext only if encrypted to one of our keys", function()
+      local function stub_for(owned_keyid)
+        return table.concat({
+          'case "$*" in',
+          "  *--decrypt*)",
+          "    echo '[GNUPG:] ENC_TO CF8305747F25268D 18 0' >&2",
+          "    echo '[GNUPG:] ERROR pkdecrypt_failed 67108949' >&2",
+          "    exit 2;;",
+          "  *--list-secret-keys*) echo 'ssb:u:255:18:" .. owned_keyid .. ":1:::::::::';;",
+          "  *) printf 'ENC:'; cat;;",
+          "esac",
+        }, "\n")
+      end
+
+      vim.fn.writefile({ "mine" }, notes .. "/own.md")
+      setup_auto(stub_for("CF8305747F25268D"))
+      edit(notes .. "/own.md")
+      vim.cmd("silent write")
+      assert.is_false(exists(notes .. "/own.md"))
+
+      package.loaded["gpg"] = nil
+      gpg = require("gpg")
+      vim.fn.writefile({ "theirs" }, notes .. "/other.md")
+      setup_auto(stub_for("0000000000000000"))
+      edit(notes .. "/other.md")
+      vim.cmd("silent write")
+      assert.same({ "theirs" }, vim.fn.readfile(notes .. "/other.md"))
+    end)
+
+    it("keeps the plaintext when remove_plaintext = false", function()
+      vim.fn.writefile({ "keep me" }, notes .. "/bob.md")
+      setup_auto(nil, { auto_encrypt = { remove_plaintext = false } })
+      edit(notes .. "/bob.md")
+      vim.cmd("silent write")
+
+      assert.same({ "keep me" }, vim.fn.readfile(notes .. "/bob.md"))
+      assert.is_true(exists(notes .. "/bob.md.gpg"))
+    end)
+
+    it("refuses to overwrite an existing .gpg file unless :w! is used", function()
+      vim.fn.writefile({ "NEWER-CIPHERTEXT" }, notes .. "/carol.md.gpg")
+      setup_auto()
+      local buf = edit(notes .. "/carol.md")
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "stale" })
+
+      pcall(vim.cmd, "silent write")
+      assert.same({ "NEWER-CIPHERTEXT" }, vim.fn.readfile(notes .. "/carol.md.gpg"))
+      assert.is_true(vim.bo[buf].modified)
+      assert.is_false(exists(notes .. "/carol.md"))
+
+      vim.cmd("silent write!")
+      assert.same({ "ENC:stale" }, vim.fn.readfile(notes .. "/carol.md.gpg"))
+    end)
+
+    it("leaves markdown outside the configured patterns alone", function()
+      setup_auto()
+      vim.fn.mkdir(dir .. "/code", "p")
+      local buf = edit(dir .. "/code/README.md")
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "public" })
+      vim.cmd("silent write")
+
+      assert.same({ "public" }, vim.fn.readfile(dir .. "/code/README.md"))
+      assert.is_false(exists(dir .. "/code/README.md.gpg"))
+    end)
+
+    it("expands ~ in patterns", function()
+      gpg.setup({ auto_encrypt = { patterns = { "~/autoenc-test/*.md" } } })
+      local autocmds = vim.api.nvim_get_autocmds({ group = "gpg_nvim", event = "BufWriteCmd" })
+      local found = false
+      for _, au in ipairs(autocmds) do
+        if au.pattern == vim.fs.normalize("~") .. "/autoenc-test/*.md" then
+          found = true
+        end
+      end
+      assert.is_true(found)
+    end)
+  end)
+
+  describe("loading screen", function()
+    local ns = vim.api.nvim_create_namespace("gpg_nvim_loading")
+    local dir, secret_file
+
+    --- All virtual-line text currently drawn in buf by the loading screen.
+    local function screen_text(buf)
+      local texts = {}
+      for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })) do
+        for _, vline in ipairs(mark[4].virt_lines or {}) do
+          for _, chunk in ipairs(vline) do
+            table.insert(texts, chunk[1])
+          end
+        end
+      end
+      return table.concat(texts, " ")
+    end
+
+    before_each(function()
+      dir = vim.fn.tempname()
+      vim.fn.mkdir(dir, "p")
+      secret_file = dir .. "/secret.txt.gpg"
+      vim.fn.writefile({ "CIPHERTEXT" }, secret_file)
+    end)
+
+    after_each(function()
+      vim.fn.inputsecret = nil -- restore the builtin
+      vim.cmd("silent! %bwipeout!")
+      vim.fn.delete(dir, "rf")
+    end)
+
+    it("shows a centered message while decrypting and removes it afterwards", function()
+      gpg.setup({ gpg_binary_path = make_stub("sleep 1; printf 'plain\\n'"), show_progress = "none" })
+
+      vim.cmd("edit " .. vim.fn.fnameescape(secret_file))
+      local buf = vim.api.nvim_get_current_buf()
+      assert.is_true(vim.wait(900, function()
+        return screen_text(buf):find("Decrypting...", 1, true) ~= nil
+      end, 20))
+      assert.truthy(screen_text(buf):find("secret.txt.gpg", 1, true))
+      assert.same({ "" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false)) -- not buffer content
+
+      assert.is_true(vim.wait(5000, function()
+        return vim.b[buf].gpg_decrypting == false
+      end, 20))
+      assert.equals("", screen_text(buf))
+      assert.same({ "plain" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    end)
+
+    it("explains a failed decryption in the buffer", function()
+      vim.fn.inputsecret = function()
+        return ""
+      end
+      gpg.setup({
+        gpg_binary_path = make_stub(table.concat({
+          "echo '[GNUPG:] ERROR pkdecrypt_failed 67108949' >&2",
+          "exit 2",
+        }, "\n")),
+        show_progress = "none",
+      })
+
+      vim.cmd("edit " .. vim.fn.fnameescape(secret_file))
+      local buf = vim.api.nvim_get_current_buf()
+      assert.is_true(vim.wait(5000, function()
+        return vim.b[buf].gpg_decrypting == false
+      end, 20))
+
+      local text = screen_text(buf)
+      assert.truthy(text:find("Could not decrypt secret.txt.gpg", 1, true))
+      assert.truthy(text:find("decryption cancelled", 1, true))
+      assert.truthy(text:find("Run :e to try again", 1, true))
+    end)
+
+    it("can be turned off", function()
+      gpg.setup({
+        gpg_binary_path = make_stub("sleep 1; printf 'plain\\n'"),
+        show_progress = "none",
+        show_loading_screen = false,
+      })
+
+      vim.cmd("edit " .. vim.fn.fnameescape(secret_file))
+      local buf = vim.api.nvim_get_current_buf()
+      vim.wait(400)
+      assert.equals("", screen_text(buf))
+      vim.wait(5000, function()
+        return vim.b[buf].gpg_decrypting == false
+      end, 20)
+    end)
+  end)
 end)

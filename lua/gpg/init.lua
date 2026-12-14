@@ -10,6 +10,10 @@ local M = {}
 --- @field op_binary string Path to the 1Password CLI
 --- @field cache_ttl integer Seconds to keep the passphrase in Neovim memory (0 = off, -1 = until exit)
 
+--- @class GpgAutoEncryptConfig
+--- @field patterns string|string[] Plaintext files to save encrypted instead (e.g. "~/notes/*.md")
+--- @field remove_plaintext boolean Delete the plaintext file once its encrypted copy is verified
+
 --- @class GpgConfig
 --- @field gpg_binary_path string Path to GPG binary
 --- @field file_patterns string|string[] File patterns for encrypted files
@@ -17,7 +21,9 @@ local M = {}
 --- @field use_armor boolean Use ASCII armor output
 --- @field allow_clipboard boolean Allow the system clipboard in encrypted buffers
 --- @field show_progress "spinner"|"toast"|"none" How to show encrypt/decrypt progress
+--- @field show_loading_screen boolean Centered "Decrypting..." message in the buffer while it decrypts
 --- @field passphrase GpgPassphraseConfig How the secret-key passphrase is obtained
+--- @field auto_encrypt GpgAutoEncryptConfig Plaintext files that are always saved encrypted
 M.config = {
   gpg_binary_path = "gpg",
   file_patterns = "*.gpg",
@@ -33,6 +39,10 @@ M.config = {
   --   "toast"   - a transient vim.notify message
   --   "none"    - no progress shown (errors are still reported)
   show_progress = "spinner",
+  -- Show an animated "Decrypting..." screen in the middle of the buffer
+  -- while it is decrypted (and why it failed, if it does). Drawn as
+  -- virtual text: it is never part of the file. Independent of show_progress.
+  show_loading_screen = true,
   -- How to unlock your secret key. gpg-agent's own cache is always tried
   -- first; these settings only matter when the agent does not have it.
   passphrase = {
@@ -50,6 +60,18 @@ M.config = {
     -- Also remember the passphrase in Neovim's memory for this many
     -- seconds: 0 = never (rely on gpg-agent's cache), -1 = until exit.
     cache_ttl = 0,
+  },
+  -- Plaintext files that must never be written to disk as plaintext. A
+  -- matching file (e.g. notes/alice.md) gets the same leak protections as
+  -- a .gpg buffer, and `:w` writes notes/alice.md.gpg instead, renames the
+  -- buffer to it and (by default) deletes any plaintext copy on disk.
+  auto_encrypt = {
+    -- Autocmd file patterns; "~" and $VARS are expanded. Empty = disabled.
+    -- e.g. { "~/Documents/notes/*.md", "*/journal/*.markdown" }
+    patterns = {},
+    -- Delete the plaintext file after its encrypted copy was written and
+    -- verified to decrypt back to the same content.
+    remove_plaintext = true,
   },
 }
 
@@ -221,9 +243,9 @@ end
 --- Split gpg stderr (run with --status-fd 2) into status info and the
 --- human-readable message.
 --- @param stderr string|nil
---- @return { need_passphrase: boolean, bad_passphrase: boolean, key: string|nil, message: string }
+--- @return { need_passphrase: boolean, bad_passphrase: boolean, key: string|nil, recipients: string[], message: string }
 local function parse_status(stderr)
-  local info = { need_passphrase = false, bad_passphrase = false, key = nil }
+  local info = { need_passphrase = false, bad_passphrase = false, key = nil, recipients = {} }
   local human = {}
   for line in (stderr or ""):gmatch("[^\n]+") do
     local status = line:match("^%[GNUPG:%] (.*)$")
@@ -231,6 +253,8 @@ local function parse_status(stderr)
       local keyword, rest = status:match("^(%S+)%s*(.*)$")
       if keyword == "KEY_CONSIDERED" and not info.key then
         info.key = rest:match("^(%x+)")
+      elseif keyword == "ENC_TO" then
+        table.insert(info.recipients, rest:match("^(%x+)"))
       elseif keyword == "BAD_PASSPHRASE" then
         info.bad_passphrase = true
       elseif keyword == "ERROR" then
@@ -473,12 +497,22 @@ local function atomic_write(file_path, data)
     return false
   end
 
-  local ok, write_err = uv.fs_write(fd, data)
-  uv.fs_close(fd)
+  -- fs_write returns the byte count; a short write (e.g. disk full) must not
+  -- be renamed over the original as truncated ciphertext.
+  local written, write_err = 0, nil
+  while written < #data do
+    local n, err = uv.fs_write(fd, data:sub(written + 1), written)
+    if not n or n <= 0 then
+      write_err = err or "short write"
+      break
+    end
+    written = written + n
+  end
+  local closed, close_err = uv.fs_close(fd)
 
-  if not ok then
+  if written < #data or not closed then
     uv.fs_unlink(tmp_path)
-    vim.notify("gpg.nvim: write failed: " .. tostring(write_err), vim.log.levels.ERROR)
+    vim.notify("gpg.nvim: write failed: " .. tostring(write_err or close_err), vim.log.levels.ERROR)
     return false
   end
 
@@ -540,6 +574,137 @@ local function populate_decrypted(buf, file_path, content)
   vim.bo[buf].modeline = false
 end
 
+local loading_ns = vim.api.nvim_create_namespace("gpg_nvim_loading")
+
+-- Braille spinner and nf-fa-lock, built from codepoints so this file stays ASCII.
+local SPINNER = vim.tbl_map(vim.fn.nr2char, {
+  0x280B,
+  0x2819,
+  0x2839,
+  0x2838,
+  0x283C,
+  0x2834,
+  0x2826,
+  0x2827,
+  0x2807,
+  0x280F,
+})
+local LOCK = vim.fn.nr2char(0xf023)
+
+-- [buf] = token of the loading screen currently drawn in that buffer.
+local active_screens = {}
+
+--- Draw centered lines in the (empty) buffer as virtual text, so they are
+--- never part of the buffer content and can never be written to disk.
+--- @param buf integer
+--- @param lines { [1]: string, [2]: string }[] { text, highlight } per line
+local function draw_centered(buf, lines)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  local win = vim.fn.bufwinid(buf)
+  local height = win ~= -1 and vim.api.nvim_win_get_height(win) or vim.o.lines
+  local width = win ~= -1 and vim.api.nvim_win_get_width(win) or vim.o.columns
+
+  local virt_lines = {}
+  for _ = 1, math.max(0, math.floor((height - #lines) / 2) - 1) do
+    table.insert(virt_lines, { { "" } })
+  end
+  for _, line in ipairs(lines) do
+    local pad = math.max(0, math.floor((width - vim.fn.strdisplaywidth(line[1])) / 2))
+    table.insert(virt_lines, { { string.rep(" ", pad) }, { line[1], line[2] } })
+  end
+  vim.api.nvim_buf_set_extmark(buf, loading_ns, 0, 0, {
+    id = 1,
+    virt_lines = virt_lines,
+    virt_lines_leftcol = true, -- center on the whole window, gutter included
+  })
+end
+
+--- Show an animated "decrypting" screen in the middle of the buffer.
+--- @param buf integer
+--- @param file_path string
+--- @return { stage: fun(text: string), fail: fun(reason: string), stop: fun() }
+local function start_loading_screen(buf, file_path)
+  local noop = function() end
+  if active_screens[buf] then
+    active_screens[buf].stop_timer() -- an older flow for this buffer (:e)
+  end
+  active_screens[buf] = nil
+  vim.api.nvim_buf_clear_namespace(buf, loading_ns, 0, -1)
+  if not M.config.show_loading_screen then
+    return { stage = noop, fail = noop, stop = noop }
+  end
+
+  local title = LOCK .. "  " .. vim.fn.fnamemodify(file_path, ":t")
+  local stage = "Decrypting..."
+  local frame = 1
+  local timer = uv.new_timer()
+
+  local function render()
+    draw_centered(buf, {
+      { SPINNER[frame] .. "  " .. title, "Title" },
+      { "" },
+      { stage, "Comment" },
+    })
+  end
+
+  local function stop_timer()
+    if timer and not timer:is_closing() then
+      timer:stop()
+      timer:close()
+    end
+  end
+  local token = { stop_timer = stop_timer }
+  active_screens[buf] = token
+  local function current()
+    return active_screens[buf] == token and vim.api.nvim_buf_is_valid(buf)
+  end
+
+  -- First frame after a short delay, so files that decrypt instantly
+  -- (passphrase cached) open without a flash of the loading screen.
+  timer:start(
+    150,
+    100,
+    vim.schedule_wrap(function()
+      if not current() then
+        return stop_timer()
+      end
+      frame = frame % #SPINNER + 1
+      render()
+    end)
+  )
+
+  return {
+    stage = function(text)
+      stage = text
+      if current() then
+        render()
+      end
+    end,
+    -- Leave a static explanation instead of a blank, locked buffer.
+    fail = function(reason)
+      stop_timer()
+      if not current() then
+        return
+      end
+      draw_centered(buf, {
+        { LOCK .. "  Could not decrypt " .. vim.fn.fnamemodify(file_path, ":t"), "ErrorMsg" },
+        { "" },
+        { reason, "Comment" },
+        { "Run :e to try again", "Comment" },
+      })
+    end,
+    stop = function()
+      stop_timer()
+      if current() then
+        active_screens[buf] = nil
+        vim.api.nvim_buf_clear_namespace(buf, loading_ns, 0, -1)
+      end
+    end,
+  }
+end
+
 --- Decrypt a file into a buffer asynchronously so opening never blocks the
 --- UI. The buffer is locked while GPG runs and populated on completion.
 ---
@@ -566,6 +731,7 @@ local function decrypt_into_buffer_async(buf, file_path)
   decrypt_generation[buf] = gen
 
   local progress = start_progress("Decrypting " .. vim.fn.fnamemodify(file_path, ":t"))
+  local screen = start_loading_screen(buf, file_path)
   local source = M.config.passphrase.source
   local ctx = { file = file_path, key = nil, retry = false }
   local attempts = 0
@@ -590,14 +756,20 @@ local function decrypt_into_buffer_async(buf, file_path)
       release_lock()
     end
     if not alive() then
+      screen.stop()
       return -- buffer wiped, or re-read by a newer flow that owns its state
     end
     vim.b[buf].gpg_decrypting = false
     if content then
+      screen.stop()
       populate_decrypted(buf, file_path, content)
     else
       mark_decrypt_failed(buf)
-      vim.notify(err or "GPG decryption failed", level or vim.log.levels.ERROR)
+      err = err or "GPG decryption failed"
+      vim.notify(err, level or vim.log.levels.ERROR)
+      -- One short line for the screen: "decryption cancelled", "Bad passphrase", ...
+      local reason = err:match("[^\n]*"):gsub("^gpg%.nvim: ", ""):gsub("; run :e to try again$", "")
+      screen.fail(vim.fn.strcharpart(reason, 0, 72))
     end
   end
 
@@ -611,6 +783,7 @@ local function decrypt_into_buffer_async(buf, file_path)
 
   --- Decrypt with a passphrase; on_bad() runs if gpg rejects it.
   local function try_passphrase(passphrase, on_bad)
+    screen.stage("Decrypting...")
     spawn_decrypt(file_path, passphrase, function(result)
       if not alive() then
         return finish()
@@ -632,6 +805,7 @@ local function decrypt_into_buffer_async(buf, file_path)
       return finish(nil, "gpg.nvim: too many wrong passphrases; run :e to try again")
     end
     attempts = attempts + 1
+    screen.stage("Enter your passphrase in the command line")
     prompt_passphrase(ctx, function(passphrase)
       if not alive() then
         return finish()
@@ -648,6 +822,7 @@ local function decrypt_into_buffer_async(buf, file_path)
 
   local function from_source()
     if source == "op" then
+      screen.stage("Waiting for 1Password...")
       op_passphrase(function(passphrase, err)
         if not alive() then
           return finish()
@@ -708,6 +883,7 @@ local function decrypt_into_buffer_async(buf, file_path)
   end
 
   agent_attempt(function()
+    screen.stage("Waiting for the passphrase...")
     acquire_lock(function(waited)
       if finished then
         return release_lock()
@@ -726,10 +902,212 @@ local function decrypt_into_buffer_async(buf, file_path)
   end)
 end
 
+--- @param value string|string[]|nil
+--- @return string[]
+local function as_list(value)
+  if type(value) == "string" then
+    return { value }
+  end
+  return vim.deepcopy(value or {})
+end
+
+--- Guards shared by every encrypting write. Returns false to abort.
+--- @param buf integer
+--- @return boolean
+local function write_allowed(buf)
+  -- The buffer is empty until decryption finishes; writing it now would
+  -- replace the real file with an encrypted empty one.
+  if vim.b[buf].gpg_decrypting then
+    vim.notify(
+      "gpg.nvim: refusing to write -- decryption still in progress; original file left untouched",
+      vim.log.levels.ERROR
+    )
+    return false
+  end
+
+  -- Never overwrite a file whose decryption failed
+  if vim.b[buf].gpg_decrypt_failed then
+    vim.notify("gpg.nvim: refusing to write -- decryption failed; original file left untouched", vim.log.levels.ERROR)
+    return false
+  end
+
+  -- Warn once if this content was edited before the buffer was protected
+  -- (e.g. `:w secret.gpg` from a scratch buffer). The file will still be
+  -- encrypted, but earlier plaintext may already have reached swap/ShaDa.
+  if not vim.b[buf].gpg_protected_from_start and not vim.b[buf].gpg_leak_warned then
+    vim.b[buf].gpg_leak_warned = true
+    vim.notify(
+      "gpg.nvim: buffer was not protected before this write; earlier "
+        .. "plaintext may have leaked to swap/ShaDa this session. For "
+        .. "secrets, open the file with a .gpg name from the start.",
+      vim.log.levels.WARN
+    )
+  end
+  return true
+end
+
+--- Encrypt a buffer's content in memory and write it atomically to target.
+--- @param buf integer
+--- @param target string Destination path
+--- @return boolean ok
+--- @return string|nil content The plaintext that was encrypted
+local function encrypt_buffer_to(buf, target)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local content = table.concat(lines, "\n") .. "\n"
+
+  -- Show progress around encryption. The key label is built only when
+  -- progress is shown (it may shell out to gpg --list-secret-keys).
+  local progress
+  if M.config.show_progress ~= "none" then
+    progress = start_progress("Encrypting with key " .. encryption_key_label())
+  end
+  local encrypted = M.encrypt(content)
+  finish_progress(progress)
+
+  if not encrypted or not atomic_write(target, encrypted) then
+    return false
+  end
+  return true, content
+end
+
+--- @return table<string, boolean> set of long key ids of our secret (sub)keys
+local function own_secret_key_ids()
+  local ids = {}
+  local result = run_gpg({ "--list-secret-keys", "--with-colons" })
+  for line in (result.stdout or ""):gmatch("[^\n]+") do
+    local fields = vim.split(line, ":", { plain = true })
+    if (fields[1] == "sec" or fields[1] == "ssb") and fields[5] and fields[5] ~= "" then
+      ids[fields[5]:upper()] = true
+    end
+  end
+  return ids
+end
+
+--- Check that an encrypted file we just wrote is really recoverable before
+--- deleting its plaintext. Decrypts it (without prompting) and compares the
+--- content; if the passphrase is not cached, at least require that it is
+--- encrypted to one of our own secret keys.
+--- @param path string
+--- @param expected string
+--- @return boolean
+local function verify_encrypted(path, expected)
+  local result = run_gpg({ "--status-fd", "2", "--decrypt", "--", path })
+  if result.code == 0 then
+    return result.stdout == expected
+  end
+  local status = parse_status(result.stderr)
+  if not status.need_passphrase then
+    return false
+  end
+  local own = own_secret_key_ids()
+  for _, keyid in ipairs(status.recipients) do
+    if own[keyid:upper()] then
+      return true
+    end
+  end
+  return false
+end
+
+--- True when path is handled by the regular encrypted-file autocmds
+--- (file_patterns), so the auto-encrypt handlers must leave it alone.
+--- @param path string
+--- @return boolean
+local function is_encrypted_name(path)
+  for _, pat in ipairs(as_list(M.config.file_patterns)) do
+    local subject = pat:find("/", 1, true) and path or vim.fn.fnamemodify(path, ":t")
+    if vim.fn.match(subject, vim.fn.glob2regpat(pat)) >= 0 then
+      return true
+    end
+  end
+  return false
+end
+
+--- `:w` on an auto-encrypted plaintext file (e.g. notes/alice.md): write
+--- notes/alice.md.gpg instead, switch the buffer to it, and remove any
+--- plaintext copy on disk. The plaintext file itself is never written.
+--- @param buf integer
+local function auto_encrypt_write(buf)
+  local plain_path = vim.fn.expand("<afile>:p")
+  if is_encrypted_name(plain_path) or not write_allowed(buf) then
+    return
+  end
+
+  local target = plain_path .. ".gpg"
+  local display = vim.fn.fnamemodify(target, ":~:.")
+
+  -- Don't clobber an existing encrypted file with this buffer (e.g. a stale
+  -- plaintext copy opened next to a newer .gpg) unless asked to with :w!.
+  if uv.fs_stat(target) and vim.v.cmdbang ~= 1 then
+    vim.notify(
+      "gpg.nvim: " .. display .. " already exists; open it instead, or use :w! to overwrite it",
+      vim.log.levels.ERROR
+    )
+    return
+  end
+
+  local ok, content = encrypt_buffer_to(buf, target)
+  if not ok then
+    return -- buffer stays 'modified'; nothing was written
+  end
+
+  -- `:w other.md` writes an encrypted copy; the buffer keeps its name.
+  -- (Compare with %:p, not nvim_buf_get_name(): the latter resolves symlinks.)
+  if plain_path ~= vim.fn.expand("%:p") then
+    vim.notify("gpg.nvim: wrote encrypted copy " .. display)
+    return
+  end
+
+  -- From now on this is a regular .gpg buffer: later :w go to the .gpg
+  -- file through the normal handler.
+  local old_name = vim.api.nvim_buf_get_name(buf)
+  vim.api.nvim_buf_set_name(buf, target)
+  vim.bo[buf].modified = false
+  vim.b[buf].gpg_decrypt_failed = false
+
+  -- Renaming leaves an unlisted placeholder buffer with the old name; drop it
+  -- so `:e #` can't bring back an empty plaintext file. (Exact name match:
+  -- bufnr() treats names as patterns and would match the .gpg buffer.)
+  for _, other in ipairs(vim.api.nvim_list_bufs()) do
+    if
+      other ~= buf
+      and vim.api.nvim_buf_get_name(other) == old_name
+      and not vim.bo[other].buflisted
+      and not vim.api.nvim_buf_is_loaded(other)
+    then
+      pcall(vim.api.nvim_buf_delete, other, { force = true })
+    end
+  end
+
+  local msg = "gpg.nvim: saved encrypted as " .. display
+  if uv.fs_stat(plain_path) and M.config.auto_encrypt.remove_plaintext then
+    if verify_encrypted(target, content) then
+      local removed, err = uv.fs_unlink(plain_path)
+      if removed then
+        msg = msg .. "; removed plaintext " .. vim.fn.fnamemodify(plain_path, ":t")
+      else
+        vim.notify("gpg.nvim: could not remove plaintext " .. plain_path .. ": " .. tostring(err), vim.log.levels.ERROR)
+      end
+    else
+      vim.notify(
+        "gpg.nvim: kept plaintext "
+          .. vim.fn.fnamemodify(plain_path, ":~:.")
+          .. " -- could not verify that "
+          .. display
+          .. " can be decrypted with your keys. Delete it yourself once you have checked the .gpg file.",
+        vim.log.levels.WARN
+      )
+    end
+  end
+  vim.notify(msg)
+end
+
 --- Set up autocmds for transparent GPG file handling
 local function setup_autocmds()
   local group = vim.api.nvim_create_augroup("gpg_nvim", { clear = true })
-  local pattern = M.config.file_patterns
+  local pattern = as_list(M.config.file_patterns)
+  local auto_patterns = vim.tbl_map(vim.fs.normalize, as_list(M.config.auto_encrypt.patterns))
+  -- Every buffer that can hold plaintext secrets.
+  local protected_patterns = vim.list_extend(vim.deepcopy(pattern), auto_patterns)
 
   -- Before reading OR creating: lock down the buffer/session against
   -- plaintext leaks. BufNewFile is essential: when you create a *new* .gpg
@@ -757,7 +1135,7 @@ local function setup_autocmds()
   -- that already leaked while the buffer was edited under its old name, so we
   -- also warn the user.
   vim.api.nvim_create_autocmd("BufFilePost", {
-    pattern = pattern,
+    pattern = protected_patterns,
     group = group,
     desc = "gpg.nvim: protect buffer renamed to an encrypted name",
     callback = function()
@@ -801,41 +1179,10 @@ local function setup_autocmds()
     pattern = pattern,
     group = group,
     desc = "gpg.nvim: encrypt and write file",
-    callback = function()
-      -- The buffer is empty until decryption finishes; writing it now would
-      -- replace the real file with an encrypted empty one.
-      if vim.b.gpg_decrypting then
-        vim.notify(
-          "gpg.nvim: refusing to write -- decryption still in progress; original file left untouched",
-          vim.log.levels.ERROR
-        )
+    callback = function(args)
+      if not write_allowed(args.buf) then
         return
       end
-
-      -- Never overwrite a file whose decryption failed
-      if vim.b.gpg_decrypt_failed then
-        vim.notify(
-          "gpg.nvim: refusing to write -- decryption failed; original file left untouched",
-          vim.log.levels.ERROR
-        )
-        return
-      end
-
-      -- Warn once if this content was edited before the buffer was protected
-      -- (e.g. `:w secret.gpg` from a scratch buffer). The file will still be
-      -- encrypted, but earlier plaintext may already have reached swap/ShaDa.
-      if not vim.b.gpg_protected_from_start and not vim.b.gpg_leak_warned then
-        vim.b.gpg_leak_warned = true
-        vim.notify(
-          "gpg.nvim: buffer was not protected before this write; earlier "
-            .. "plaintext may have leaked to swap/ShaDa this session. For "
-            .. "secrets, open the file with a .gpg name from the start.",
-          vim.log.levels.WARN
-        )
-      end
-
-      local lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
-      local content = table.concat(lines, "\n") .. "\n"
 
       -- Resolve the actual write target. For `:w` this is the buffer's own
       -- file; for `:w other.gpg` it is the other file (a copy).
@@ -844,30 +1191,39 @@ local function setup_autocmds()
         target = vim.fn.expand("%:p")
       end
 
-      -- Show progress around encryption. The key label is built only when
-      -- progress is shown (it may shell out to gpg --list-secret-keys).
-      local progress
-      if M.config.show_progress ~= "none" then
-        progress = start_progress("Encrypting with key " .. encryption_key_label())
-      end
-
-      local encrypted = M.encrypt(content)
-      if not encrypted then
-        finish_progress(progress)
-        return -- Encryption failed, buffer stays 'modified' so no data is lost
-      end
-
-      finish_progress(progress)
-
-      if atomic_write(target, encrypted) then
+      -- On failure the buffer stays 'modified', so no data is lost.
+      if encrypt_buffer_to(args.buf, target) then
         -- Clear 'modified' only when writing the buffer's own file (:w),
         -- not when writing a copy elsewhere (:w other.gpg).
         if target == vim.fn.expand("%:p") then
-          vim.bo.modified = false
+          vim.bo[args.buf].modified = false
         end
       end
     end,
   })
+
+  if #auto_patterns > 0 then
+    -- Plaintext files that are always saved encrypted: protect them from the
+    -- start (no swap/undo/ShaDa), but they hold plaintext, so no binary read
+    -- and no decrypt.
+    vim.api.nvim_create_autocmd({ "BufReadPre", "BufNewFile" }, {
+      pattern = auto_patterns,
+      group = group,
+      desc = "gpg.nvim: lock down auto-encrypted buffer against plaintext leaks",
+      callback = function()
+        lockdown_buffer(true)
+      end,
+    })
+
+    vim.api.nvim_create_autocmd("BufWriteCmd", {
+      pattern = auto_patterns,
+      group = group,
+      desc = "gpg.nvim: save as <file>.gpg instead of plaintext",
+      callback = function(args)
+        auto_encrypt_write(args.buf)
+      end,
+    })
+  end
 
   -- Optionally keep decrypted content out of the system clipboard. The
   -- 'clipboard' option is global, so we disable it on entering an encrypted
@@ -875,7 +1231,7 @@ local function setup_autocmds()
   -- registers ("+/"*) still work for deliberate copies.
   if not M.config.allow_clipboard then
     vim.api.nvim_create_autocmd("BufEnter", {
-      pattern = pattern,
+      pattern = protected_patterns,
       group = group,
       desc = "gpg.nvim: disable system clipboard in encrypted buffer",
       callback = function()
@@ -887,7 +1243,7 @@ local function setup_autocmds()
     })
 
     vim.api.nvim_create_autocmd("BufLeave", {
-      pattern = pattern,
+      pattern = protected_patterns,
       group = group,
       desc = "gpg.nvim: restore system clipboard on leaving encrypted buffer",
       callback = function()

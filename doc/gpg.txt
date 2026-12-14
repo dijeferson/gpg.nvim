@@ -61,6 +61,11 @@ Defaults: >lua
         op_binary = "op",
         cache_ttl = 0,
       },
+      show_loading_screen = true,
+      auto_encrypt = {
+        patterns = {},
+        remove_plaintext = true,
+      },
     })
 <
                                                         *gpg-gpg_binary_path*
@@ -107,6 +112,36 @@ show_progress ~
     Errors (failed decrypt/encrypt) are always reported regardless. Decrypt
     is asynchronous so the spinner animates on open; encrypt on save is
     synchronous (for data safety) so it shows only briefly.
+
+                                                    *gpg-show_loading_screen*
+show_loading_screen ~
+    boolean (default: true)
+    While a buffer decrypts, show an animated message in its middle, with a
+    second line saying what it is waiting for (gpg, 1Password, your
+    passphrase). If decryption fails, the message explains why and tells
+    you to run :e to try again. Drawn as virtual text, so it is never part
+    of the buffer. Independent of |gpg-show_progress|.
+
+                                                           *gpg-auto_encrypt*
+auto_encrypt ~
+    table
+    Plaintext files that must never be written to disk as plaintext.
+
+    patterns ~
+        string|string[] (default: {})
+        Autocmd file patterns (|file-pattern|); "~" and $VARS are expanded.
+        e.g. { "~/Documents/notes/*.md" }. Empty disables the feature.
+        A matching buffer, e.g. notes/alice.md, is protected like a .gpg
+        buffer from the moment it is opened. :w writes notes/alice.md.gpg
+        instead (never alice.md) and renames the buffer to it. If
+        alice.md.gpg already exists, :w refuses; use :w! to overwrite it.
+    remove_plaintext ~
+        boolean (default: true)
+        Delete an existing plaintext alice.md once alice.md.gpg is verified.
+        The check decrypts the new file and compares the content. If the
+        passphrase is not cached, it checks that the file is encrypted to
+        one of your own secret keys instead. If verification fails, the
+        plaintext is kept and you are warned.
 
                                                              *gpg-passphrase*
 passphrase ~

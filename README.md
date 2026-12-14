@@ -51,6 +51,13 @@ require("gpg").setup({
     op_binary = "op",
     cache_ttl = 0,       -- also keep it in Neovim memory: seconds, 0 = off, -1 = until exit
   },
+  -- Centered "Decrypting..." screen in the buffer while it decrypts
+  show_loading_screen = true,
+  -- Plaintext files that are always saved encrypted (see "Auto-encrypt" below)
+  auto_encrypt = {
+    patterns = {},           -- e.g. { "~/notes/*.md" }; empty = off
+    remove_plaintext = true, -- delete the plaintext once the .gpg is verified
+  },
 })
 ```
 
@@ -145,6 +152,47 @@ Decryption runs asynchronously, so the spinner animates while the file
 decrypts on open. Encryption on save is synchronous (for data safety), so its
 indicator shows only briefly.
 
+### Loading screen
+
+`show_loading_screen` (default `true`), independent of `show_progress`,
+puts an animated message in the middle of the buffer while it decrypts. Its
+second line says what it is waiting for: gpg, 1Password, or your
+passphrase. If decryption fails, the message explains why and tells you to
+run `:e` to try again. It is drawn as virtual text, so it is never part of
+the buffer and can't be saved. Files that decrypt instantly (passphrase
+cached) open without it flashing.
+
+## Auto-encrypt
+
+To stop secrets in a notes directory from ever reaching disk (or git) in
+plaintext, list the files in `auto_encrypt.patterns`:
+
+```lua
+require("gpg").setup({
+  auto_encrypt = { patterns = { "~/Documents/notes/*.md" } },
+})
+```
+
+For a matching file, e.g. `~/Documents/notes/alice.md`:
+
+- The buffer gets the same leak protections as a `.gpg` buffer from the
+  moment it is opened (no swap, undo file, ShaDa or clipboard).
+- `:w` writes **`alice.md.gpg`** (encrypted, `0600`). It never writes
+  `alice.md`. The buffer is renamed to `alice.md.gpg`, so later saves and
+  re-opens are normal encrypted-file edits.
+- If a plaintext `alice.md` already exists (e.g. copied from a template),
+  it is deleted once `alice.md.gpg` is verified. The check decrypts the new
+  file and compares it with what was saved. If the passphrase isn't cached,
+  it instead checks that the file is encrypted to one of your own secret
+  keys. If verification fails, the plaintext is kept and you get a warning.
+  Set `remove_plaintext = false` to always keep it.
+- If `alice.md.gpg` already exists, `:w` refuses, so a stale plaintext copy
+  can't overwrite newer encrypted notes. Use `:w!` to overwrite on purpose.
+
+Patterns are autocmd file patterns (`:h file-pattern`), and `~` and `$VARS`
+are expanded. Markdown outside the patterns (READMEs in code repos, etc.)
+is not touched.
+
 ## Workflow
 
 **Decide a file is secret before you start typing, and open it with a `.gpg`
@@ -207,6 +255,8 @@ What the plugin does to keep plaintext off disk:
   so a wrong key or corrupted file can never be overwritten with garbage.
   Writes are also refused **while decryption is still running** (e.g. while
   you are being asked for the passphrase), since the buffer is empty then
+- Writes check that every byte reached disk before renaming the temp file
+  over the original, so a full disk can't leave truncated ciphertext
 - The passphrase is passed to gpg on **stdin**, never in argv or the
   environment. It is held in Neovim memory only if you set
   `passphrase.cache_ttl`
