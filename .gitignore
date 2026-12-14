@@ -8,3 +8,6 @@ tags
 
 # OS
 .DS_Store
+
+# Local AI assistant settings
+.claude/

@@ -87,6 +87,29 @@ local cached_key_id = nil
 
 local uv = vim.uv or vim.loop
 
+--- Notify with a "gpg.nvim" title. Keep messages short, or split them with
+--- "\n": notifier toasts are narrow, and some (snacks.nvim) draw soft-wrapped
+--- lines with a gap that shows whatever is underneath.
+--- @param msg string
+--- @param level integer|nil
+local function notify(msg, level)
+  vim.notify(msg, level or vim.log.levels.INFO, { title = "gpg.nvim" })
+end
+
+--- The most useful line of gpg's stderr: the last human-readable line,
+--- without "[GNUPG:]" status lines or the "gpg: " prefix.
+--- @param stderr string|nil
+--- @return string
+local function gpg_error_line(stderr)
+  local last = ""
+  for line in (stderr or ""):gmatch("[^\n]+") do
+    if not line:match("^%[GNUPG:%]") and vim.trim(line) ~= "" then
+      last = line
+    end
+  end
+  return vim.trim((last:gsub("^gpg: ", "")))
+end
+
 -- GnuPG error codes (low 16 bits of the number in "[GNUPG:] ERROR" lines).
 local GPG_ERR_BAD_PASSPHRASE = 11
 local GPG_ERR_NO_PIN_ENTRY = 85 -- agent needed a passphrase; pinentry-mode error
@@ -291,7 +314,7 @@ function M.decrypt(file_path)
   local result = run_gpg({ "--decrypt", "--", file_path })
 
   if result.code ~= 0 then
-    vim.notify("GPG decryption failed: " .. (result.stderr or ""), vim.log.levels.ERROR)
+    notify("Decryption failed: " .. gpg_error_line(result.stderr), vim.log.levels.ERROR)
     return nil
   end
   return result.stdout or ""
@@ -317,7 +340,7 @@ function M.encrypt(content)
   local result = run_gpg(args, content)
 
   if result.code ~= 0 then
-    vim.notify("GPG encryption failed: " .. (result.stderr or ""), vim.log.levels.ERROR)
+    notify("Encryption failed: " .. gpg_error_line(result.stderr), vim.log.levels.ERROR)
     return nil
   end
   return result.stdout
@@ -493,7 +516,7 @@ local function atomic_write(file_path, data)
   -- O_WRONLY|O_CREAT|O_TRUNC with mode 0600
   local fd = uv.fs_open(tmp_path, "w", mode)
   if not fd then
-    vim.notify("gpg.nvim: cannot create temp file for " .. file_path, vim.log.levels.ERROR)
+    notify("Cannot create a temp file next to " .. vim.fn.fnamemodify(file_path, ":t"), vim.log.levels.ERROR)
     return false
   end
 
@@ -512,7 +535,7 @@ local function atomic_write(file_path, data)
 
   if written < #data or not closed then
     uv.fs_unlink(tmp_path)
-    vim.notify("gpg.nvim: write failed: " .. tostring(write_err or close_err), vim.log.levels.ERROR)
+    notify("Write failed: " .. tostring(write_err or close_err), vim.log.levels.ERROR)
     return false
   end
 
@@ -523,7 +546,7 @@ local function atomic_write(file_path, data)
   local rename_ok, rename_err = os.rename(tmp_path, file_path)
   if not rename_ok then
     uv.fs_unlink(tmp_path)
-    vim.notify("gpg.nvim: rename failed: " .. tostring(rename_err), vim.log.levels.ERROR)
+    notify("Rename failed: " .. tostring(rename_err), vim.log.levels.ERROR)
     return false
   end
 
@@ -743,7 +766,7 @@ local function decrypt_into_buffer_async(buf, file_path)
   end
 
   --- @param content string|nil Plaintext on success
-  --- @param err string|nil Failure message
+  --- @param err string|nil Short failure reason (one line)
   --- @param level integer|nil Log level for err
   local function finish(content, err, level)
     if finished then
@@ -765,20 +788,18 @@ local function decrypt_into_buffer_async(buf, file_path)
       populate_decrypted(buf, file_path, content)
     else
       mark_decrypt_failed(buf)
-      err = err or "GPG decryption failed"
-      vim.notify(err, level or vim.log.levels.ERROR)
-      -- One short line for the screen: "decryption cancelled", "Bad passphrase", ...
-      local reason = err:match("[^\n]*"):gsub("^gpg%.nvim: ", ""):gsub("; run :e to try again$", "")
-      screen.fail(vim.fn.strcharpart(reason, 0, 72))
+      err = err or "Decryption failed"
+      notify(err .. "\nRun :e to try again.", level or vim.log.levels.ERROR)
+      screen.fail(vim.fn.strcharpart(err, 0, 72))
     end
   end
 
   local function failure_message(result, status)
     if result.code == 124 then
-      return "GPG decryption timed out"
+      return "Decryption timed out"
     end
-    local msg = status.message ~= "" and status.message or ("gpg exited with code " .. result.code)
-    return "GPG decryption failed: " .. msg
+    local line = gpg_error_line(status.message)
+    return "Decryption failed: " .. (line ~= "" and line or ("gpg exited with code " .. result.code))
   end
 
   --- Decrypt with a passphrase; on_bad() runs if gpg rejects it.
@@ -802,7 +823,7 @@ local function decrypt_into_buffer_async(buf, file_path)
 
   local function ask()
     if attempts >= MAX_PROMPT_ATTEMPTS then
-      return finish(nil, "gpg.nvim: too many wrong passphrases; run :e to try again")
+      return finish(nil, "Too many wrong passphrases")
     end
     attempts = attempts + 1
     screen.stage("Enter your passphrase in the command line")
@@ -811,7 +832,7 @@ local function decrypt_into_buffer_async(buf, file_path)
         return finish()
       end
       if not passphrase then
-        return finish(nil, "gpg.nvim: decryption cancelled; run :e to try again", vim.log.levels.WARN)
+        return finish(nil, "Decryption cancelled", vim.log.levels.WARN)
       end
       try_passphrase(passphrase, function()
         ctx.retry = true
@@ -828,24 +849,23 @@ local function decrypt_into_buffer_async(buf, file_path)
           return finish()
         end
         if not passphrase then
-          vim.notify(
-            "gpg.nvim: 1Password CLI could not read the passphrase (" .. err .. "); asking instead",
-            vim.log.levels.WARN
-          )
+          -- op errors look like "[ERROR] <date> <time> could not read secret '...': <reason>"
+          local reason = err:gsub("^%[ERROR%]%s+%S+%s+%S+%s+", ""):match("([^:]+)$") or err
+          notify("1Password: " .. vim.trim(reason) .. "\nAsking for the passphrase instead.", vim.log.levels.WARN)
           return ask()
         end
         try_passphrase(passphrase, function()
-          vim.notify("gpg.nvim: the passphrase from 1Password was rejected; asking instead", vim.log.levels.WARN)
+          notify("The passphrase from 1Password was rejected.\nAsking for it instead.", vim.log.levels.WARN)
           ask()
         end)
       end)
     elseif type(source) == "function" then
       local ok, passphrase = pcall(source, { file = file_path, key = ctx.key })
       if not ok or type(passphrase) ~= "string" or passphrase == "" then
-        return finish(nil, "gpg.nvim: passphrase provider returned no passphrase")
+        return finish(nil, "Passphrase provider returned nothing")
       end
       try_passphrase(passphrase, function()
-        finish(nil, "gpg.nvim: passphrase from the custom provider was rejected")
+        finish(nil, "Passphrase from the provider was rejected")
       end)
     else
       ask()
@@ -918,16 +938,13 @@ local function write_allowed(buf)
   -- The buffer is empty until decryption finishes; writing it now would
   -- replace the real file with an encrypted empty one.
   if vim.b[buf].gpg_decrypting then
-    vim.notify(
-      "gpg.nvim: refusing to write -- decryption still in progress; original file left untouched",
-      vim.log.levels.ERROR
-    )
+    notify("Not saved: still decrypting.\nThe file on disk is untouched.", vim.log.levels.ERROR)
     return false
   end
 
   -- Never overwrite a file whose decryption failed
   if vim.b[buf].gpg_decrypt_failed then
-    vim.notify("gpg.nvim: refusing to write -- decryption failed; original file left untouched", vim.log.levels.ERROR)
+    notify("Not saved: decryption failed.\nThe file on disk is untouched.", vim.log.levels.ERROR)
     return false
   end
 
@@ -936,10 +953,10 @@ local function write_allowed(buf)
   -- encrypted, but earlier plaintext may already have reached swap/ShaDa.
   if not vim.b[buf].gpg_protected_from_start and not vim.b[buf].gpg_leak_warned then
     vim.b[buf].gpg_leak_warned = true
-    vim.notify(
-      "gpg.nvim: buffer was not protected before this write; earlier "
-        .. "plaintext may have leaked to swap/ShaDa this session. For "
-        .. "secrets, open the file with a .gpg name from the start.",
+    notify(
+      "This buffer was not protected before this save:\n"
+        .. "earlier plaintext may be in swap/ShaDa files.\n"
+        .. "Open secrets with a .gpg name from the start.",
       vim.log.levels.WARN
     )
   end
@@ -1033,15 +1050,12 @@ local function auto_encrypt_write(buf)
   end
 
   local target = plain_path .. ".gpg"
-  local display = vim.fn.fnamemodify(target, ":~:.")
+  local display = vim.fn.fnamemodify(target, ":t")
 
   -- Don't clobber an existing encrypted file with this buffer (e.g. a stale
   -- plaintext copy opened next to a newer .gpg) unless asked to with :w!.
   if uv.fs_stat(target) and vim.v.cmdbang ~= 1 then
-    vim.notify(
-      "gpg.nvim: " .. display .. " already exists; open it instead, or use :w! to overwrite it",
-      vim.log.levels.ERROR
-    )
+    notify(display .. " already exists.\nOpen it instead, or :w! to overwrite it.", vim.log.levels.ERROR)
     return
   end
 
@@ -1053,7 +1067,7 @@ local function auto_encrypt_write(buf)
   -- `:w other.md` writes an encrypted copy; the buffer keeps its name.
   -- (Compare with %:p, not nvim_buf_get_name(): the latter resolves symlinks.)
   if plain_path ~= vim.fn.expand("%:p") then
-    vim.notify("gpg.nvim: wrote encrypted copy " .. display)
+    notify("Wrote encrypted copy " .. display)
     return
   end
 
@@ -1078,27 +1092,30 @@ local function auto_encrypt_write(buf)
     end
   end
 
-  local msg = "gpg.nvim: saved encrypted as " .. display
+  local msg = "Saved as " .. display
   if uv.fs_stat(plain_path) and M.config.auto_encrypt.remove_plaintext then
     if verify_encrypted(target, content) then
       local removed, err = uv.fs_unlink(plain_path)
       if removed then
-        msg = msg .. "; removed plaintext " .. vim.fn.fnamemodify(plain_path, ":t")
+        msg = msg .. "\nPlaintext copy removed"
       else
-        vim.notify("gpg.nvim: could not remove plaintext " .. plain_path .. ": " .. tostring(err), vim.log.levels.ERROR)
+        notify(
+          "Could not remove plaintext " .. vim.fn.fnamemodify(plain_path, ":t") .. ":\n" .. tostring(err),
+          vim.log.levels.ERROR
+        )
       end
     else
-      vim.notify(
-        "gpg.nvim: kept plaintext "
-          .. vim.fn.fnamemodify(plain_path, ":~:.")
-          .. " -- could not verify that "
+      notify(
+        "Kept plaintext "
+          .. vim.fn.fnamemodify(plain_path, ":t")
+          .. ":\ncould not verify that "
           .. display
-          .. " can be decrypted with your keys. Delete it yourself once you have checked the .gpg file.",
+          .. "\ndecrypts with your keys. Delete the plaintext\nonce you have checked the .gpg file.",
         vim.log.levels.WARN
       )
     end
   end
-  vim.notify(msg)
+  notify(msg)
 end
 
 --- Set up autocmds for transparent GPG file handling
@@ -1142,10 +1159,10 @@ local function setup_autocmds()
       if not vim.b.gpg_protected_from_start then
         lockdown_buffer(false)
         vim.b.gpg_leak_warned = true
-        vim.notify(
-          "gpg.nvim: this buffer was edited before becoming encrypted; "
-            .. "earlier content may have leaked to swap/ShaDa this session. "
-            .. "For secrets, open the file with a .gpg name from the start.",
+        notify(
+          "This buffer was edited before it was encrypted:\n"
+            .. "earlier text may be in swap/ShaDa files.\n"
+            .. "Open secrets with a .gpg name from the start.",
           vim.log.levels.WARN
         )
       end
@@ -1261,16 +1278,12 @@ local function validate_passphrase_config()
   local p = M.config.passphrase
   local valid = { prompt = true, op = true, pinentry = true }
   if type(p.source) ~= "function" and not valid[p.source] then
-    vim.notify(
-      "gpg.nvim: unknown passphrase.source " .. vim.inspect(p.source) .. '; using "prompt"',
-      vim.log.levels.ERROR
-    )
+    notify("Unknown passphrase.source " .. vim.inspect(p.source) .. '.\nUsing "prompt".', vim.log.levels.ERROR)
     p.source = "prompt"
   end
   if p.source == "op" and (type(p.op_reference) ~= "string" or not p.op_reference:match("^op://")) then
-    vim.notify(
-      'gpg.nvim: passphrase.source = "op" needs passphrase.op_reference, '
-        .. 'e.g. "op://Private/GPG key/password"',
+    notify(
+      'passphrase.source = "op" needs passphrase.op_reference,\n' .. 'e.g. "op://Private/GPG key/password"',
       vim.log.levels.ERROR
     )
   end
@@ -1285,7 +1298,7 @@ function M.setup(opts)
 
   -- Requires vim.system() for binary-safe GPG I/O (Neovim 0.10+)
   if vim.fn.has("nvim-0.10") ~= 1 then
-    vim.notify("gpg.nvim: requires Neovim 0.10 or later", vim.log.levels.ERROR)
+    notify("Requires Neovim 0.10 or later", vim.log.levels.ERROR)
     return
   end
 
@@ -1294,7 +1307,7 @@ function M.setup(opts)
 
   -- Verify GPG is available
   if vim.fn.executable(M.config.gpg_binary_path) ~= 1 then
-    vim.notify("gpg.nvim: " .. M.config.gpg_binary_path .. " not found in PATH", vim.log.levels.WARN)
+    notify(M.config.gpg_binary_path .. " not found in PATH", vim.log.levels.WARN)
     return
   end
 
@@ -1320,12 +1333,12 @@ function M.setup(opts)
         return vim.system({ "gpgconf", "--reload", "gpg-agent" }):wait()
       end)
       if not ok or result.code ~= 0 then
-        vim.notify("gpg.nvim: could not flush gpg-agent (gpgconf --reload gpg-agent)", vim.log.levels.ERROR)
+        notify("Could not flush gpg-agent\n(gpgconf --reload gpg-agent failed)", vim.log.levels.ERROR)
         return
       end
-      vim.notify("gpg.nvim: forgot cached passphrases (Neovim and gpg-agent)")
+      notify("Forgot cached passphrases\n(Neovim and gpg-agent)")
     else
-      vim.notify("gpg.nvim: forgot passphrases cached by Neovim (use ! to also flush gpg-agent)")
+      notify("Forgot passphrases cached by Neovim.\nUse :GpgClearCache! to also flush gpg-agent.")
     end
   end, { bang = true, desc = "gpg.nvim: forget cached passphrases" })
 

@@ -792,7 +792,7 @@ describe("gpg.nvim", function()
 
       local text = screen_text(buf)
       assert.truthy(text:find("Could not decrypt secret.txt.gpg", 1, true))
-      assert.truthy(text:find("decryption cancelled", 1, true))
+      assert.truthy(text:find("Decryption cancelled", 1, true))
       assert.truthy(text:find("Run :e to try again", 1, true))
     end)
 
