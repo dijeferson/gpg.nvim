@@ -3,6 +3,13 @@
 
 local M = {}
 
+--- @class GpgPassphraseConfig
+--- @field source "prompt"|"op"|"pinentry"|fun(ctx: table): string|nil Where to get the passphrase
+--- @field op_reference string|nil 1Password secret reference, e.g. "op://Private/GPG/password"
+--- @field op_account string|nil 1Password account (passed as --account)
+--- @field op_binary string Path to the 1Password CLI
+--- @field cache_ttl integer Seconds to keep the passphrase in Neovim memory (0 = off, -1 = until exit)
+
 --- @class GpgConfig
 --- @field gpg_binary_path string Path to GPG binary
 --- @field file_patterns string|string[] File patterns for encrypted files
@@ -10,6 +17,7 @@ local M = {}
 --- @field use_armor boolean Use ASCII armor output
 --- @field allow_clipboard boolean Allow the system clipboard in encrypted buffers
 --- @field show_progress "spinner"|"toast"|"none" How to show encrypt/decrypt progress
+--- @field passphrase GpgPassphraseConfig How the secret-key passphrase is obtained
 M.config = {
   gpg_binary_path = "gpg",
   file_patterns = "*.gpg",
@@ -25,6 +33,24 @@ M.config = {
   --   "toast"   - a transient vim.notify message
   --   "none"    - no progress shown (errors are still reported)
   show_progress = "spinner",
+  -- How to unlock your secret key. gpg-agent's own cache is always tried
+  -- first; these settings only matter when the agent does not have it.
+  passphrase = {
+    -- "prompt"   - masked prompt inside Neovim (default)
+    -- "op"       - read it from 1Password CLI (`op read <op_reference>`),
+    --              falling back to the prompt if that fails
+    -- "pinentry" - let gpg-agent launch its pinentry (only safe with a GUI
+    --              pinentry such as pinentry-mac; a terminal pinentry
+    --              fights Neovim for the screen)
+    -- function(ctx) -> string|nil - custom provider; ctx = { file, key }
+    source = "prompt",
+    op_reference = nil,
+    op_account = nil,
+    op_binary = "op",
+    -- Also remember the passphrase in Neovim's memory for this many
+    -- seconds: 0 = never (rely on gpg-agent's cache), -1 = until exit.
+    cache_ttl = 0,
+  },
 }
 
 -- Track setup state to prevent double initialization
@@ -39,6 +65,54 @@ local cached_key_id = nil
 
 local uv = vim.uv or vim.loop
 
+-- GnuPG error codes (low 16 bits of the number in "[GNUPG:] ERROR" lines).
+local GPG_ERR_BAD_PASSPHRASE = 11
+local GPG_ERR_NO_PIN_ENTRY = 85 -- agent needed a passphrase; pinentry-mode error
+
+local GPG_TIMEOUT_MS = 30000
+local OP_TIMEOUT_MS = 120000 -- leaves time to approve with Touch ID / 1Password
+local MAX_PROMPT_ATTEMPTS = 3
+
+-- Passphrases remembered in Neovim memory when cache_ttl ~= 0.
+-- [key fingerprint or "default"] = { value = string, expires = ms|nil }
+local passphrase_cache = {}
+
+-- Only one passphrase acquisition (prompt / 1Password) runs at a time, so
+-- opening several encrypted files at once asks once: later waiters retry
+-- gpg-agent first, which caches the passphrase after the first success.
+local acquire_busy = false
+local acquire_queue = {}
+
+-- Per-buffer decrypt generation; a re-read (:e) invalidates older flows.
+local decrypt_generation = {}
+
+--- Pinentry mode for gpg calls that must never prompt. "error" makes
+--- gpg-agent fail fast instead of launching pinentry on Neovim's terminal
+--- (which is what corrupts the screen). nil keeps the agent default.
+--- @return string|nil
+local function noninteractive_mode()
+  if M.config.passphrase.source == "pinentry" then
+    return nil
+  end
+  return "error"
+end
+
+--- Build a gpg command line.
+--- @param args string[] Operation arguments
+--- @param pinentry_mode string|nil "error", "loopback" or nil (agent default)
+--- @return string[]
+local function gpg_cmd(args, pinentry_mode)
+  local cmd = { M.config.gpg_binary_path, "--quiet", "--yes", "--batch", "--no-tty" }
+  if pinentry_mode then
+    vim.list_extend(cmd, { "--pinentry-mode", pinentry_mode })
+  end
+  if pinentry_mode == "loopback" then
+    -- Passphrase is read from stdin, never from argv (visible in `ps`).
+    vim.list_extend(cmd, { "--passphrase-fd", "0" })
+  end
+  return vim.list_extend(cmd, args)
+end
+
 --- Run GPG synchronously, capturing output in a binary-safe way.
 --- vim.fn.system() mangles NUL bytes in binary output, which corrupts
 --- encrypted data; vim.system() preserves bytes exactly.
@@ -46,11 +120,7 @@ local uv = vim.uv or vim.loop
 --- @param stdin string|nil Data to pipe to GPG's stdin
 --- @return vim.SystemCompleted result Completed process (code/stdout/stderr)
 local function run_gpg(args, stdin)
-  local cmd = { M.config.gpg_binary_path, "--quiet", "--yes", "--batch" }
-  for _, arg in ipairs(args) do
-    table.insert(cmd, arg)
-  end
-  return vim.system(cmd, { stdin = stdin }):wait()
+  return vim.system(gpg_cmd(args, noninteractive_mode()), { stdin = stdin }):wait()
 end
 
 --- Start a progress indicator according to config.show_progress:
@@ -70,7 +140,7 @@ local function start_progress(message)
           title = "gpg.nvim",
           message = message,
           lsp_client = { name = "gpg.nvim" }, -- groups it like an LSP task
-          percentage = nil,                   -- indeterminate -> spinner
+          percentage = nil, -- indeterminate -> spinner
         }),
       }
     end
@@ -142,13 +212,48 @@ local function lockdown_buffer(protected_from_start)
   vim.opt_local.swapfile = false -- No swap file (security)
   vim.opt_local.undofile = false -- No persistent undo (security)
   vim.opt_local.modeline = false -- Don't honor modelines in decrypted text
-  disable_disk_persistence()     -- No ShaDa/backup leaks for this session
+  disable_disk_persistence() -- No ShaDa/backup leaks for this session
   if protected_from_start then
     vim.b.gpg_protected_from_start = true
   end
 end
 
---- Decrypt a GPG-encrypted file
+--- Split gpg stderr (run with --status-fd 2) into status info and the
+--- human-readable message.
+--- @param stderr string|nil
+--- @return { need_passphrase: boolean, bad_passphrase: boolean, key: string|nil, message: string }
+local function parse_status(stderr)
+  local info = { need_passphrase = false, bad_passphrase = false, key = nil }
+  local human = {}
+  for line in (stderr or ""):gmatch("[^\n]+") do
+    local status = line:match("^%[GNUPG:%] (.*)$")
+    if status then
+      local keyword, rest = status:match("^(%S+)%s*(.*)$")
+      if keyword == "KEY_CONSIDERED" and not info.key then
+        info.key = rest:match("^(%x+)")
+      elseif keyword == "BAD_PASSPHRASE" then
+        info.bad_passphrase = true
+      elseif keyword == "ERROR" then
+        local code = tonumber(rest:match("^%S+%s+(%d+)"))
+        if code then
+          code = code % 65536
+          if code == GPG_ERR_NO_PIN_ENTRY then
+            info.need_passphrase = true
+          elseif code == GPG_ERR_BAD_PASSPHRASE then
+            info.bad_passphrase = true
+          end
+        end
+      end
+    else
+      table.insert(human, line)
+    end
+  end
+  info.message = table.concat(human, "\n")
+  return info
+end
+
+--- Decrypt a GPG-encrypted file synchronously. Never prompts: it succeeds
+--- only if gpg-agent can unlock the key without asking.
 --- @param file_path string Path to the encrypted file
 --- @return string|nil content Decrypted content, or nil on failure
 function M.decrypt(file_path)
@@ -192,6 +297,161 @@ function M.encrypt(content)
     return nil
   end
   return result.stdout
+end
+
+--- Forget passphrases remembered in Neovim memory (see passphrase.cache_ttl).
+--- gpg-agent keeps its own cache; flush that with `gpgconf --reload gpg-agent`.
+function M.clear_passphrase_cache()
+  passphrase_cache = {}
+end
+
+--- @param key string
+--- @return string|nil
+local function cache_get(key)
+  local entry = passphrase_cache[key]
+  if not entry then
+    return nil
+  end
+  if entry.expires and uv.now() >= entry.expires then
+    passphrase_cache[key] = nil
+    return nil
+  end
+  return entry.value
+end
+
+--- @param key string
+--- @param value string
+local function cache_put(key, value)
+  local ttl = M.config.passphrase.cache_ttl or 0
+  if ttl == 0 then
+    return
+  end
+  passphrase_cache[key] = { value = value, expires = ttl > 0 and (uv.now() + ttl * 1000) or nil }
+end
+
+--- Run fn once no other passphrase acquisition is in progress.
+--- @param fn fun(waited: boolean) Must eventually call release_lock()
+local function acquire_lock(fn)
+  if acquire_busy then
+    table.insert(acquire_queue, fn)
+    return
+  end
+  acquire_busy = true
+  fn(false)
+end
+
+local function release_lock()
+  local next_fn = table.remove(acquire_queue, 1)
+  if next_fn then
+    vim.schedule(function()
+      next_fn(true)
+    end)
+  else
+    acquire_busy = false
+  end
+end
+
+--- Ask for the passphrase with a masked prompt inside Neovim (no pinentry).
+--- @param ctx { file: string, key: string|nil, retry: boolean|nil }
+--- @param cb fun(passphrase: string|nil) nil when cancelled
+local function prompt_passphrase(ctx, cb)
+  local function ask()
+    local label = ctx.key and ctx.key:sub(-16) or "default key"
+    local msg = string.format(
+      "%sPassphrase for %s (key %s): ",
+      ctx.retry and "Bad passphrase. " or "",
+      vim.fn.fnamemodify(ctx.file, ":t"),
+      label
+    )
+    vim.fn.inputsave()
+    local ok, value = pcall(vim.fn.inputsecret, msg)
+    vim.fn.inputrestore()
+    vim.api.nvim_echo({ { "" } }, false, {}) -- clear the prompt line
+    if not ok or type(value) ~= "string" or value == "" then
+      cb(nil)
+    else
+      cb(value)
+    end
+  end
+
+  -- When started as `nvim file.gpg`, wait for the UI to finish starting up
+  -- so the prompt is not drawn over (or lost in) the initial screen.
+  if vim.v.vim_did_enter == 0 and #vim.api.nvim_list_uis() > 0 then
+    vim.api.nvim_create_autocmd("VimEnter", {
+      once = true,
+      callback = function()
+        vim.schedule(ask)
+      end,
+    })
+  else
+    vim.schedule(ask)
+  end
+end
+
+--- Read the passphrase from 1Password CLI.
+--- @param cb fun(passphrase: string|nil, err: string|nil)
+local function op_passphrase(cb)
+  local p = M.config.passphrase
+  if type(p.op_reference) ~= "string" or p.op_reference == "" then
+    cb(nil, "passphrase.op_reference is not set")
+    return
+  end
+
+  local cmd = { p.op_binary or "op", "read" }
+  if p.op_account then
+    vim.list_extend(cmd, { "--account", p.op_account })
+  end
+  table.insert(cmd, p.op_reference)
+
+  local ok, err = pcall(
+    vim.system,
+    cmd,
+    { text = true, timeout = OP_TIMEOUT_MS },
+    vim.schedule_wrap(function(result)
+      if result.code ~= 0 then
+        local reason = vim.trim(result.stderr or "")
+        if result.code == 124 then
+          reason = "timed out"
+        end
+        cb(nil, reason ~= "" and reason or ("exit " .. result.code))
+        return
+      end
+      local value = (result.stdout or ""):gsub("[\r\n]+$", "")
+      if value == "" then
+        cb(nil, "empty value")
+      else
+        cb(value)
+      end
+    end)
+  )
+  if not ok then
+    cb(nil, tostring(err)) -- e.g. `op` is not installed
+  end
+end
+
+--- Spawn `gpg --decrypt` asynchronously.
+--- @param file_path string
+--- @param passphrase string|nil nil = rely on gpg-agent (never prompts)
+--- @param cb fun(result: vim.SystemCompleted)
+local function spawn_decrypt(file_path, passphrase, cb)
+  local mode = passphrase and "loopback" or noninteractive_mode()
+  local cmd = gpg_cmd({ "--status-fd", "2", "--decrypt", "--", file_path }, mode)
+  local opts = {}
+  if passphrase then
+    opts.stdin = passphrase .. "\n"
+  end
+  if mode then
+    -- Nothing interactive can happen, so a hang means something is wrong.
+    -- (With the agent's own pinentry the user may still be typing.)
+    opts.timeout = GPG_TIMEOUT_MS
+  end
+
+  local ok, err = pcall(vim.system, cmd, opts, vim.schedule_wrap(cb))
+  if not ok then
+    vim.schedule(function()
+      cb({ code = -1, signal = 0, stdout = "", stderr = tostring(err) })
+    end)
+  end
 end
 
 --- Atomically write data to a file with restrictive permissions.
@@ -272,10 +532,22 @@ local function populate_decrypted(buf, file_path, content)
   local inner_name = vim.fn.fnamemodify(file_path, ":t:r")
   local ft = inner_name ~= "" and vim.filetype.match({ filename = inner_name }) or nil
   vim.bo[buf].filetype = ft or "gpg"
+
+  -- FileType autocmds/ftplugins (e.g. `setlocal swapfile`) just ran on a
+  -- buffer that now holds plaintext: re-assert the leak protections.
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].undofile = false
+  vim.bo[buf].modeline = false
 end
 
 --- Decrypt a file into a buffer asynchronously so opening never blocks the
 --- UI. The buffer is locked while GPG runs and populated on completion.
+---
+--- Flow: try gpg-agent without prompting (succeeds when the passphrase is
+--- cached). If a passphrase is needed, get it from the Neovim cache, the
+--- configured source (1Password / custom function) or a masked prompt, and
+--- hand it to gpg over stdin with --pinentry-mode loopback. gpg-agent then
+--- caches it, so the next `nvim file.gpg` opens without asking.
 --- @param buf integer Target buffer
 --- @param file_path string Path to the encrypted file
 local function decrypt_into_buffer_async(buf, file_path)
@@ -286,30 +558,172 @@ local function decrypt_into_buffer_async(buf, file_path)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
   vim.bo[buf].modified = false
   vim.bo[buf].modifiable = false
+  -- Blocks BufWriteCmd: writing now would encrypt the empty buffer over
+  -- the real file.
+  vim.b[buf].gpg_decrypting = true
+
+  local gen = (decrypt_generation[buf] or 0) + 1
+  decrypt_generation[buf] = gen
 
   local progress = start_progress("Decrypting " .. vim.fn.fnamemodify(file_path, ":t"))
+  local source = M.config.passphrase.source
+  local ctx = { file = file_path, key = nil, retry = false }
+  local attempts = 0
+  local holding_lock = false
+  local finished = false
 
-  local cmd = {
-    M.config.gpg_binary_path, "--quiet", "--yes", "--batch", "--decrypt", "--", file_path,
-  }
+  local function alive()
+    return vim.api.nvim_buf_is_valid(buf) and decrypt_generation[buf] == gen
+  end
 
-  vim.system(cmd, {}, vim.schedule_wrap(function(result)
-    -- The buffer may have been closed before GPG finished.
-    if not vim.api.nvim_buf_is_valid(buf) then
-      finish_progress(progress)
+  --- @param content string|nil Plaintext on success
+  --- @param err string|nil Failure message
+  --- @param level integer|nil Log level for err
+  local function finish(content, err, level)
+    if finished then
       return
     end
-
-    if result.code ~= 0 then
-      mark_decrypt_failed(buf)
-      finish_progress(progress)
-      vim.notify("GPG decryption failed: " .. (result.stderr or ""), vim.log.levels.ERROR)
-      return
-    end
-
-    populate_decrypted(buf, file_path, result.stdout or "")
+    finished = true
     finish_progress(progress)
-  end))
+    if holding_lock then
+      holding_lock = false
+      release_lock()
+    end
+    if not alive() then
+      return -- buffer wiped, or re-read by a newer flow that owns its state
+    end
+    vim.b[buf].gpg_decrypting = false
+    if content then
+      populate_decrypted(buf, file_path, content)
+    else
+      mark_decrypt_failed(buf)
+      vim.notify(err or "GPG decryption failed", level or vim.log.levels.ERROR)
+    end
+  end
+
+  local function failure_message(result, status)
+    if result.code == 124 then
+      return "GPG decryption timed out"
+    end
+    local msg = status.message ~= "" and status.message or ("gpg exited with code " .. result.code)
+    return "GPG decryption failed: " .. msg
+  end
+
+  --- Decrypt with a passphrase; on_bad() runs if gpg rejects it.
+  local function try_passphrase(passphrase, on_bad)
+    spawn_decrypt(file_path, passphrase, function(result)
+      if not alive() then
+        return finish()
+      end
+      if result.code == 0 then
+        cache_put(ctx.key or "default", passphrase)
+        return finish(result.stdout or "")
+      end
+      local status = parse_status(result.stderr)
+      if status.bad_passphrase then
+        return on_bad()
+      end
+      finish(nil, failure_message(result, status))
+    end)
+  end
+
+  local function ask()
+    if attempts >= MAX_PROMPT_ATTEMPTS then
+      return finish(nil, "gpg.nvim: too many wrong passphrases; run :e to try again")
+    end
+    attempts = attempts + 1
+    prompt_passphrase(ctx, function(passphrase)
+      if not alive() then
+        return finish()
+      end
+      if not passphrase then
+        return finish(nil, "gpg.nvim: decryption cancelled; run :e to try again", vim.log.levels.WARN)
+      end
+      try_passphrase(passphrase, function()
+        ctx.retry = true
+        ask()
+      end)
+    end)
+  end
+
+  local function from_source()
+    if source == "op" then
+      op_passphrase(function(passphrase, err)
+        if not alive() then
+          return finish()
+        end
+        if not passphrase then
+          vim.notify(
+            "gpg.nvim: 1Password CLI could not read the passphrase (" .. err .. "); asking instead",
+            vim.log.levels.WARN
+          )
+          return ask()
+        end
+        try_passphrase(passphrase, function()
+          vim.notify("gpg.nvim: the passphrase from 1Password was rejected; asking instead", vim.log.levels.WARN)
+          ask()
+        end)
+      end)
+    elseif type(source) == "function" then
+      local ok, passphrase = pcall(source, { file = file_path, key = ctx.key })
+      if not ok or type(passphrase) ~= "string" or passphrase == "" then
+        return finish(nil, "gpg.nvim: passphrase provider returned no passphrase")
+      end
+      try_passphrase(passphrase, function()
+        finish(nil, "gpg.nvim: passphrase from the custom provider was rejected")
+      end)
+    else
+      ask()
+    end
+  end
+
+  local function with_passphrase()
+    local key = ctx.key or "default"
+    local cached = cache_get(key)
+    if cached then
+      return try_passphrase(cached, function()
+        passphrase_cache[key] = nil
+        from_source()
+      end)
+    end
+    from_source()
+  end
+
+  --- Decrypt via gpg-agent only; on_need() runs if a passphrase is required.
+  local function agent_attempt(on_need)
+    spawn_decrypt(file_path, nil, function(result)
+      if not alive() then
+        return finish()
+      end
+      if result.code == 0 then
+        return finish(result.stdout or "")
+      end
+      local status = parse_status(result.stderr)
+      ctx.key = ctx.key or status.key
+      if status.need_passphrase and source ~= "pinentry" then
+        return on_need()
+      end
+      finish(nil, failure_message(result, status))
+    end)
+  end
+
+  agent_attempt(function()
+    acquire_lock(function(waited)
+      if finished then
+        return release_lock()
+      end
+      holding_lock = true
+      if not alive() then
+        return finish()
+      end
+      if waited then
+        -- Another buffer may have just unlocked this key in gpg-agent.
+        agent_attempt(with_passphrase)
+      else
+        with_passphrase()
+      end
+    end)
+  end)
 end
 
 --- Set up autocmds for transparent GPG file handling
@@ -321,7 +735,9 @@ local function setup_autocmds()
   -- plaintext leaks. BufNewFile is essential: when you create a *new* .gpg
   -- file, BufReadPre never fires (there is nothing to read), so without this
   -- the swap file and ShaDa would leak the plaintext you type.
-  vim.api.nvim_create_autocmd({ "BufReadPre", "FileReadPre", "BufNewFile" }, {
+  -- (FileReadPre/Post are deliberately not handled: `:r file.gpg` would
+  -- otherwise decrypt the host buffer's path and wipe the host buffer.)
+  vim.api.nvim_create_autocmd({ "BufReadPre", "BufNewFile" }, {
     pattern = pattern,
     group = group,
     desc = "gpg.nvim: lock down buffer against plaintext leaks",
@@ -359,13 +775,13 @@ local function setup_autocmds()
   })
 
   -- After reading: decrypt content
-  vim.api.nvim_create_autocmd({ "BufReadPost", "FileReadPost" }, {
+  vim.api.nvim_create_autocmd("BufReadPost", {
     pattern = pattern,
     group = group,
     desc = "gpg.nvim: decrypt file content",
-    callback = function()
-      local buf = vim.api.nvim_get_current_buf()
-      local file_path = vim.fn.expand("%:p")
+    callback = function(args)
+      local buf = args.buf
+      local file_path = vim.api.nvim_buf_get_name(buf)
 
       -- New/empty file: nothing to decrypt, just leave it editable.
       if vim.fn.filereadable(file_path) ~= 1 or vim.fn.getfsize(file_path) <= 0 then
@@ -386,6 +802,16 @@ local function setup_autocmds()
     group = group,
     desc = "gpg.nvim: encrypt and write file",
     callback = function()
+      -- The buffer is empty until decryption finishes; writing it now would
+      -- replace the real file with an encrypted empty one.
+      if vim.b.gpg_decrypting then
+        vim.notify(
+          "gpg.nvim: refusing to write -- decryption still in progress; original file left untouched",
+          vim.log.levels.ERROR
+        )
+        return
+      end
+
       -- Never overwrite a file whose decryption failed
       if vim.b.gpg_decrypt_failed then
         vim.notify(
@@ -474,6 +900,26 @@ local function setup_autocmds()
   end
 end
 
+--- Check the passphrase options, reporting problems once at setup.
+local function validate_passphrase_config()
+  local p = M.config.passphrase
+  local valid = { prompt = true, op = true, pinentry = true }
+  if type(p.source) ~= "function" and not valid[p.source] then
+    vim.notify(
+      "gpg.nvim: unknown passphrase.source " .. vim.inspect(p.source) .. '; using "prompt"',
+      vim.log.levels.ERROR
+    )
+    p.source = "prompt"
+  end
+  if p.source == "op" and (type(p.op_reference) ~= "string" or not p.op_reference:match("^op://")) then
+    vim.notify(
+      'gpg.nvim: passphrase.source = "op" needs passphrase.op_reference, '
+        .. 'e.g. "op://Private/GPG key/password"',
+      vim.log.levels.ERROR
+    )
+  end
+end
+
 --- Initialize the plugin
 --- @param opts GpgConfig|nil Configuration options
 function M.setup(opts)
@@ -488,6 +934,7 @@ function M.setup(opts)
   end
 
   M.config = vim.tbl_deep_extend("force", M.config, opts or {})
+  validate_passphrase_config()
 
   -- Verify GPG is available
   if vim.fn.executable(M.config.gpg_binary_path) ~= 1 then
@@ -509,6 +956,22 @@ function M.setup(opts)
       gpg = { icon = vim.fn.nr2char(0xf023), color = "#e0af68", name = "Gpg" },
     })
   end
+
+  vim.api.nvim_create_user_command("GpgClearCache", function(cmd)
+    M.clear_passphrase_cache()
+    if cmd.bang then
+      local ok, result = pcall(function()
+        return vim.system({ "gpgconf", "--reload", "gpg-agent" }):wait()
+      end)
+      if not ok or result.code ~= 0 then
+        vim.notify("gpg.nvim: could not flush gpg-agent (gpgconf --reload gpg-agent)", vim.log.levels.ERROR)
+        return
+      end
+      vim.notify("gpg.nvim: forgot cached passphrases (Neovim and gpg-agent)")
+    else
+      vim.notify("gpg.nvim: forgot passphrases cached by Neovim (use ! to also flush gpg-agent)")
+    end
+  end, { bang = true, desc = "gpg.nvim: forget cached passphrases" })
 
   setup_autocmds()
   initialized = true

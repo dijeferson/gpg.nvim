@@ -11,7 +11,8 @@
 --- @return string path Path to the executable stub
 local function make_stub(body)
   local path = vim.fn.tempname()
-  vim.fn.writefile({ "#!/bin/sh", body }, path)
+  -- One list item per line: writefile() turns embedded newlines into NULs.
+  vim.fn.writefile(vim.list_extend({ "#!/bin/sh" }, vim.split(body, "\n", { plain = true })), path)
   vim.fn.setfperm(path, "rwxr-xr-x")
   return path
 end
@@ -218,6 +219,329 @@ describe("gpg.nvim", function()
 
       vim.cmd("silent! bwipeout!")
       vim.fn.delete(tmp)
+    end)
+  end)
+  describe("passphrase handling", function()
+    -- A fake gpg that imitates real GnuPG status output (captured from
+    -- GnuPG 2.5): with --pinentry-mode error it reports "No pinentry" unless
+    -- the fake agent cache file exists; with loopback it reads the passphrase
+    -- from stdin and accepts only "right". Every invocation's argv is logged.
+    local dir, gpg_log, op_log, agent_file, secret_file
+    local real_inputsecret
+
+    local function fake_gpg(opts)
+      opts = opts or {}
+      return make_stub(table.concat({
+        'echo "$*" >> ' .. vim.fn.shellescape(gpg_log),
+        'case "$*" in',
+        '  *"--pinentry-mode error"*)',
+        "    if [ -f " .. vim.fn.shellescape(agent_file) .. " ]; then printf 'line one\\nline two\\n'; exit 0; fi",
+        "    echo '[GNUPG:] KEY_CONSIDERED ABCDEF0123456789ABCDEF0123456789ABCDEF01 0' >&2",
+        "    echo 'gpg: decryption failed: No pinentry' >&2",
+        "    echo '[GNUPG:] ERROR pkdecrypt_failed 67108949' >&2",
+        "    exit 2;;",
+        '  *"--pinentry-mode loopback"*)',
+        "    read -r pass",
+        '    if [ "$pass" = "right" ]; then',
+        opts.agent_caches and ("      touch " .. vim.fn.shellescape(agent_file)) or "      :",
+        "      printf 'line one\\nline two\\n'; exit 0",
+        "    fi",
+        "    echo 'gpg: decryption failed: Bad passphrase' >&2",
+        "    echo '[GNUPG:] ERROR pkdecrypt_failed 67108875' >&2",
+        "    exit 2;;",
+        "esac",
+        "printf 'line one\\nline two\\n'",
+      }, "\n"))
+    end
+
+    local function fake_op(body)
+      return make_stub('echo "$*" >> ' .. vim.fn.shellescape(op_log) .. "\n" .. body)
+    end
+
+    local function read_log(path)
+      return vim.fn.filereadable(path) == 1 and vim.fn.readfile(path) or {}
+    end
+
+    --- Edit the encrypted file and wait for the async decrypt to settle.
+    local function open_and_wait()
+      vim.cmd("edit " .. vim.fn.fnameescape(secret_file))
+      local buf = vim.api.nvim_get_current_buf()
+      local settled = vim.wait(5000, function()
+        return vim.b[buf].gpg_decrypting == false
+      end, 10)
+      assert.is_true(settled, "decryption did not finish")
+      return buf
+    end
+
+    local function setup_with(passphrase_opts, gpg_opts)
+      gpg.setup({
+        gpg_binary_path = fake_gpg(gpg_opts),
+        show_progress = "none",
+        passphrase = passphrase_opts,
+      })
+    end
+
+    before_each(function()
+      dir = vim.fn.tempname()
+      vim.fn.mkdir(dir, "p")
+      gpg_log = dir .. "/gpg.log"
+      op_log = dir .. "/op.log"
+      agent_file = dir .. "/agent-cached"
+      secret_file = dir .. "/secret.txt.gpg"
+      vim.fn.writefile({ "CIPHERTEXT" }, secret_file)
+      real_inputsecret = vim.fn.inputsecret
+    end)
+
+    after_each(function()
+      vim.fn.inputsecret = real_inputsecret
+      vim.cmd("silent! %bwipeout!")
+      vim.fn.delete(dir, "rf")
+    end)
+
+    it("opens silently when gpg-agent already has the passphrase", function()
+      vim.fn.writefile({}, agent_file)
+      setup_with({ source = "op", op_reference = "op://Private/GPG/password", op_binary = fake_op("echo right") })
+
+      local buf = open_and_wait()
+
+      assert.same({ "line one", "line two" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.is_true(vim.bo[buf].modifiable)
+      assert.same({}, read_log(op_log)) -- 1Password never consulted
+      local calls = read_log(gpg_log)
+      assert.equals(1, #calls)
+      assert.truthy(calls[1]:find("--pinentry-mode error", 1, true))
+    end)
+
+    it("reads the passphrase from 1Password and pipes it to gpg via stdin", function()
+      setup_with({ source = "op", op_reference = "op://Private/GPG/password", op_binary = fake_op("echo right") })
+
+      local buf = open_and_wait()
+
+      assert.same({ "line one", "line two" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.is_false(vim.b[buf].gpg_decrypt_failed)
+      assert.same({ "read op://Private/GPG/password" }, read_log(op_log))
+
+      local calls = read_log(gpg_log)
+      assert.equals(2, #calls)
+      assert.truthy(calls[2]:find("--pinentry-mode loopback --passphrase-fd 0", 1, true))
+      for _, argv in ipairs(calls) do
+        assert.is_nil(argv:find("right", 1, true)) -- never on the command line
+      end
+    end)
+
+    it("passes --account to 1Password when configured", function()
+      setup_with({
+        source = "op",
+        op_reference = "op://Private/GPG/password",
+        op_account = "my.1password.com",
+        op_binary = fake_op("echo right"),
+      })
+
+      open_and_wait()
+
+      assert.same({ "read --account my.1password.com op://Private/GPG/password" }, read_log(op_log))
+    end)
+
+    it("falls back to the in-Neovim prompt when 1Password fails", function()
+      local prompts = 0
+      vim.fn.inputsecret = function()
+        prompts = prompts + 1
+        return "right"
+      end
+      setup_with({
+        source = "op",
+        op_reference = "op://Private/GPG/password",
+        op_binary = fake_op("echo 'not signed in' >&2; exit 1"),
+      })
+
+      local buf = open_and_wait()
+
+      assert.equals(1, prompts)
+      assert.same({ "line one", "line two" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    end)
+
+    it("prompts inside Neovim and asks again after a wrong passphrase", function()
+      local answers = { "wrong", "right" }
+      local prompts = {}
+      vim.fn.inputsecret = function(msg)
+        table.insert(prompts, msg)
+        return table.remove(answers, 1)
+      end
+      setup_with({ source = "prompt" })
+
+      local buf = open_and_wait()
+
+      assert.equals(2, #prompts)
+      assert.truthy(prompts[1]:find("secret.txt.gpg", 1, true))
+      assert.truthy(prompts[2]:find("Bad passphrase", 1, true))
+      assert.same({ "line one", "line two" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    end)
+
+    it("locks the buffer and protects the file when the prompt is cancelled", function()
+      vim.fn.inputsecret = function()
+        return ""
+      end
+      setup_with({ source = "prompt" })
+
+      local buf = open_and_wait()
+
+      assert.is_true(vim.b[buf].gpg_decrypt_failed)
+      assert.is_false(vim.bo[buf].modifiable)
+      assert.is_true(vim.bo[buf].readonly)
+      assert.is_false(vim.bo[buf].bin)
+      pcall(vim.cmd, "silent! write!")
+      assert.same({ "CIPHERTEXT" }, vim.fn.readfile(secret_file))
+    end)
+
+    it("gives up after three wrong passphrases", function()
+      local prompts = 0
+      vim.fn.inputsecret = function()
+        prompts = prompts + 1
+        return "wrong"
+      end
+      setup_with({ source = "prompt" })
+
+      local buf = open_and_wait()
+
+      assert.equals(3, prompts)
+      assert.is_true(vim.b[buf].gpg_decrypt_failed)
+    end)
+
+    it("uses a custom passphrase function", function()
+      local seen
+      setup_with({
+        source = function(ctx)
+          seen = ctx
+          return "right"
+        end,
+      })
+
+      local buf = open_and_wait()
+
+      assert.same({ "line one", "line two" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.equals(vim.api.nvim_buf_get_name(buf), seen.file)
+      assert.equals("ABCDEF0123456789ABCDEF0123456789ABCDEF01", seen.key)
+    end)
+
+    it("remembers the passphrase in Neovim memory when cache_ttl is set", function()
+      setup_with({
+        source = "op",
+        op_reference = "op://Private/GPG/password",
+        op_binary = fake_op("echo right"),
+        cache_ttl = -1,
+      })
+
+      open_and_wait()
+      vim.cmd("silent! %bwipeout!")
+      local buf = open_and_wait()
+
+      assert.same({ "line one", "line two" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+      assert.equals(1, #read_log(op_log)) -- second open used the cache
+
+      gpg.clear_passphrase_cache()
+      vim.cmd("silent! %bwipeout!")
+      open_and_wait()
+      assert.equals(2, #read_log(op_log))
+    end)
+
+    it("does not keep the passphrase in Neovim memory by default", function()
+      setup_with({ source = "op", op_reference = "op://Private/GPG/password", op_binary = fake_op("echo right") })
+
+      open_and_wait()
+      vim.cmd("silent! %bwipeout!")
+      open_and_wait()
+
+      assert.equals(2, #read_log(op_log))
+    end)
+
+    it("asks once when several encrypted buffers need the passphrase", function()
+      local prompts = 0
+      vim.fn.inputsecret = function()
+        prompts = prompts + 1
+        return "right"
+      end
+      local second = dir .. "/other.txt.gpg"
+      vim.fn.writefile({ "CIPHERTEXT" }, second)
+      -- The fake agent caches after the first loopback success, like gpg-agent.
+      setup_with({ source = "prompt" }, { agent_caches = true })
+
+      vim.cmd("edit " .. vim.fn.fnameescape(secret_file))
+      local buf1 = vim.api.nvim_get_current_buf()
+      vim.cmd("edit " .. vim.fn.fnameescape(second))
+      local buf2 = vim.api.nvim_get_current_buf()
+      assert.is_true(vim.wait(5000, function()
+        return vim.b[buf1].gpg_decrypting == false and vim.b[buf2].gpg_decrypting == false
+      end, 10))
+
+      assert.equals(1, prompts)
+      assert.same({ "line one", "line two" }, vim.api.nvim_buf_get_lines(buf1, 0, -1, false))
+      assert.same({ "line one", "line two" }, vim.api.nvim_buf_get_lines(buf2, 0, -1, false))
+    end)
+
+    it("leaves gpg-agent's pinentry alone when source = 'pinentry'", function()
+      setup_with({ source = "pinentry" })
+
+      open_and_wait()
+
+      for _, argv in ipairs(read_log(gpg_log)) do
+        assert.is_nil(argv:find("--pinentry-mode", 1, true))
+      end
+    end)
+
+    it("refuses to write while decryption is still running", function()
+      gpg.setup({
+        gpg_binary_path = make_stub("sleep 1; printf 'line one\\n'"),
+        show_progress = "none",
+      })
+
+      vim.cmd("edit " .. vim.fn.fnameescape(secret_file))
+      local buf = vim.api.nvim_get_current_buf()
+      assert.is_true(vim.b[buf].gpg_decrypting)
+      pcall(vim.cmd, "silent! write!")
+      assert.same({ "CIPHERTEXT" }, vim.fn.readfile(secret_file))
+
+      assert.is_true(vim.wait(5000, function()
+        return vim.b[buf].gpg_decrypting == false
+      end, 10))
+      assert.same({ "line one" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    end)
+
+    it("does not hook :read, which would decrypt into the wrong buffer", function()
+      gpg.setup()
+      assert.same({}, vim.api.nvim_get_autocmds({ group = "gpg_nvim", event = "FileReadPost" }))
+      assert.same({}, vim.api.nvim_get_autocmds({ group = "gpg_nvim", event = "FileReadPre" }))
+    end)
+
+    it("re-applies leak protections after the inner filetype is set", function()
+      vim.fn.writefile({}, agent_file)
+      setup_with({ source = "prompt" })
+      local group = vim.api.nvim_create_augroup("gpg_test_ft", { clear = true })
+      vim.api.nvim_create_autocmd("FileType", {
+        group = group,
+        pattern = "text",
+        command = "setlocal swapfile undofile",
+      })
+
+      local buf = open_and_wait()
+
+      assert.equals("text", vim.bo[buf].filetype)
+      assert.is_false(vim.bo[buf].swapfile)
+      assert.is_false(vim.bo[buf].undofile)
+      vim.api.nvim_del_augroup_by_id(group)
+    end)
+
+    it("never lets the synchronous decrypt/encrypt API launch pinentry", function()
+      setup_with({ source = "prompt" })
+      vim.fn.writefile({}, agent_file)
+
+      gpg.decrypt(secret_file)
+      gpg.encrypt("secret")
+
+      local calls = read_log(gpg_log)
+      assert.equals(2, #calls)
+      for _, argv in ipairs(calls) do
+        assert.truthy(argv:find("--pinentry-mode error", 1, true))
+      end
     end)
   end)
 end)

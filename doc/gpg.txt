@@ -1,0 +1,259 @@
+*gpg.txt*    Transparent GPG encryption/decryption for Neovim
+
+==============================================================================
+CONTENTS                                                          *gpg-contents*
+
+  1. Introduction ......................... |gpg-introduction|
+  2. Requirements ......................... |gpg-requirements|
+  3. Setup ................................ |gpg-setup|
+  4. Configuration ........................ |gpg-configuration|
+  5. Passphrases .......................... |gpg-passphrase|
+  6. How it works ......................... |gpg-how-it-works|
+  7. Workflow ............................. |gpg-workflow|
+  8. Security ............................. |gpg-security|
+  9. Health check ......................... |gpg-health|
+
+==============================================================================
+1. INTRODUCTION                                               *gpg-introduction*
+
+gpg.nvim transparently decrypts GPG-encrypted files when you open them and
+encrypts them again when you save. Files matching a configured pattern
+(default: "*.gpg") are handled automatically.
+
+==============================================================================
+2. REQUIREMENTS                                               *gpg-requirements*
+
+  - Neovim 0.10 or later
+  - GnuPG 2.1.12+ (the `gpg` command) installed and on your PATH
+  - Optional: 1Password CLI (`op`) to supply the passphrase
+  - A configured GPG secret key
+
+==============================================================================
+3. SETUP                                                             *gpg-setup*
+
+Call the setup function once: >lua
+
+    require("gpg").setup({})
+<
+With lazy.nvim: >lua
+
+    {
+      "dijeferson/gpg.nvim",
+      opts = {},
+    }
+<
+==============================================================================
+4. CONFIGURATION                                             *gpg-configuration*
+
+Defaults: >lua
+
+    require("gpg").setup({
+      gpg_binary_path = "gpg",
+      file_patterns = "*.gpg",
+      default_recipient = nil,
+      use_armor = false,
+      allow_clipboard = false,
+      show_progress = "spinner",
+      passphrase = {
+        source = "prompt",
+        op_reference = nil,
+        op_account = nil,
+        op_binary = "op",
+        cache_ttl = 0,
+      },
+    })
+<
+                                                        *gpg-gpg_binary_path*
+gpg_binary_path ~
+    string (default: "gpg")
+    Path to the GPG executable.
+
+                                                          *gpg-file_patterns*
+file_patterns ~
+    string|string[] (default: "*.gpg")
+    File pattern(s) treated as encrypted. May be a single glob or a list,
+    e.g. { "*.gpg", "*.asc" }.
+
+                                                      *gpg-default_recipient*
+default_recipient ~
+    string|nil (default: nil)
+    Recipient key for encryption. When nil, GPG uses
+    --default-recipient-self.
+
+                                                              *gpg-use_armor*
+use_armor ~
+    boolean (default: false)
+    Produce ASCII-armored output instead of binary. Useful when the
+    encrypted file must be copied as text (email, chat). Adds ~33% size.
+
+                                                        *gpg-allow_clipboard*
+allow_clipboard ~
+    boolean (default: false)
+    When false, the 'clipboard' option is disabled while you are inside an
+    encrypted buffer, so yanking decrypted text does not leak it to the
+    system clipboard. The previous value is restored when you leave the
+    buffer. Explicit clipboard registers ("+/"*) still work. Set true to
+    keep your normal clipboard behaviour in encrypted buffers.
+
+                                                          *gpg-show_progress*
+show_progress ~
+    "spinner"|"toast"|"none" (default: "spinner")
+    How to indicate encrypt/decrypt progress:
+      "spinner" - an animated spinner via fidget.nvim. Install and enable
+                  fidget; gpg.nvim drives its progress API. Falls back to a
+                  toast if fidget is unavailable.
+      "toast"   - a transient vim.notify message.
+      "none"    - nothing shown.
+    Errors (failed decrypt/encrypt) are always reported regardless. Decrypt
+    is asynchronous so the spinner animates on open; encrypt on save is
+    synchronous (for data safety) so it shows only briefly.
+
+                                                             *gpg-passphrase*
+passphrase ~
+    table
+    How the secret-key passphrase is obtained when gpg-agent does not
+    already have it cached. See |gpg-passphrases|.
+
+    source ~
+        "prompt"|"op"|"pinentry"|function (default: "prompt")
+          "prompt"   - masked prompt in Neovim's command line (3 attempts).
+          "op"       - `op read {op_reference}` via 1Password CLI; falls
+                       back to the prompt if that fails.
+          "pinentry" - let gpg-agent launch its own pinentry. Only use this
+                       with a GUI pinentry (e.g. pinentry-mac): a terminal
+                       pinentry draws over Neovim and steals keystrokes.
+          function(ctx) -> string|nil
+                     - custom provider; ctx.file is the file, ctx.key the
+                       secret key fingerprint (when known).
+    op_reference ~
+        string|nil (default: nil)
+        1Password secret reference, e.g. "op://Private/GPG key/password".
+    op_account ~
+        string|nil (default: nil)
+        1Password account (passed as --account) if you have several.
+    op_binary ~
+        string (default: "op")
+        Path to the 1Password CLI.
+    cache_ttl ~
+        integer (default: 0)
+        Also remember the passphrase in Neovim memory: seconds, 0 = never
+        (rely on gpg-agent's cache), -1 = until Neovim exits.
+
+==============================================================================
+5. PASSPHRASES                                               *gpg-passphrases*
+
+gpg.nvim never lets gpg-agent launch its pinentry (unless source is
+"pinentry"). On open:
+
+  1. gpg-agent is asked first without prompting (--pinentry-mode error).
+     If it has the passphrase cached, the file opens immediately.
+  2. Otherwise the passphrase comes from the Neovim cache (cache_ttl), then
+     from |gpg-passphrase| source.
+  3. It goes to gpg over stdin (--pinentry-mode loopback
+     --passphrase-fd 0), never on the command line. gpg-agent then caches
+     it, so later `nvim file.gpg` runs open without asking.
+
+Open files without typing the passphrase, using 1Password: >lua
+
+    require("gpg").setup({
+      passphrase = {
+        source = "op",
+        op_reference = "op://Private/GPG key/password",
+      },
+    })
+<
+Turn on 1Password's app integration (Settings > Developer > Integrate with
+1Password CLI) so `op` unlocks with Touch ID; a terminal `op signin` cannot
+work from inside Neovim.
+
+How long gpg-agent remembers the passphrase is set in
+~/.gnupg/gpg-agent.conf (then run `gpgconf --reload gpg-agent`): >
+
+    default-cache-ttl 28800
+    max-cache-ttl 86400
+<
+                                                              *:GpgClearCache*
+:GpgClearCache      Forget passphrases cached in Neovim memory.
+:GpgClearCache!     Also flush gpg-agent's cache (gpgconf --reload gpg-agent).
+
+==============================================================================
+6. HOW IT WORKS                                               *gpg-how-it-works*
+
+On read:
+  - Swap, persistent undo, backups and modelines are disabled for the
+    buffer, and ShaDa is disabled for the session (security).
+  - File content is decrypted and placed in the buffer.
+  - Filetype is detected from the underlying name
+    (e.g. notes.md.gpg -> markdown).
+  - If decryption fails the buffer is made unmodifiable and writes are
+    blocked, so the original file can never be overwritten with garbage.
+    Writes are also refused while decryption is still in progress.
+
+On write:
+  - Buffer content is encrypted in memory (plaintext is piped over stdin,
+    never written to a temp file).
+  - Encrypted data is written atomically (temp file + rename), created 0600
+    from the start, so the file is never truncated or world-readable.
+
+==============================================================================
+7. WORKFLOW                                                       *gpg-workflow*
+
+Decide a file is secret BEFORE you start typing, and open it with a .gpg
+name. Leak protections only apply to buffers matching |gpg-file_patterns|.
+
+Safe flow: >
+
+    :e secret.txt.gpg
+    " ...type your secret...
+    :w                    " encrypted on save; protected throughout
+<
+Unsafe flow (avoid): >
+
+    :enew
+    " ...type your secret...
+    :saveas secret.gpg    " or  :w secret.gpg
+<
+In the unsafe flow the file is still written encrypted, but while you typed,
+the buffer was not a .gpg buffer, so swap and ShaDa were live and your
+plaintext may already have leaked to ~/.local/state/nvim. Encrypting on save
+cannot scrub what already leaked. The plugin applies protection from the
+rename onward and warns you; use the safe flow next time.
+
+==============================================================================
+8. SECURITY                                                       *gpg-security*
+
+To keep plaintext off disk:
+  - Swap files disabled for encrypted buffers.
+  - Persistent undo disabled for encrypted buffers.
+  - ShaDa disabled for the session once an encrypted file is opened
+    (shada=, shadafile=NONE). ShaDa would otherwise persist registers,
+    search/command history and marks. This is a global, deliberate
+    security-over-convenience tradeoff.
+  - Backups disabled (nobackup, nowritebackup).
+  - Modelines disabled for encrypted buffers.
+  - Decrypted content lives only in buffer memory.
+  - Writes are atomic and restricted to owner read/write (0600).
+  - Failed decryption locks the buffer and blocks writes.
+  - System clipboard disabled inside encrypted buffers by default
+    (see |gpg-allow_clipboard|).
+
+Outside the plugin's control:
+  - Explicit clipboard registers ("+/"*) still copy to the system clipboard
+    even with allow_clipboard = false, as that is a deliberate user action.
+  - The plugin encrypts but does not sign, and does not verify signatures on
+    decrypt. This is intentional for encryption-at-rest, not an authenticity
+    guarantee.
+  - While a file is open, decrypted content exists in Neovim's memory.
+
+==============================================================================
+9. HEALTH CHECK                                                     *gpg-health*
+
+Run: >
+
+    :checkhealth gpg
+<
+This verifies the GPG binary, a usable secret key, your recipient
+configuration, and the passphrase setup (1Password CLI and reference,
+loopback support, gpg-agent cache TTLs, and terminal-pinentry conflicts).
+
+vim:tw=78:ts=8:ft=help:norl:

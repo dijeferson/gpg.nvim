@@ -5,7 +5,8 @@ Transparent GPG encryption/decryption for Neovim. Automatically decrypts `.gpg` 
 ## Requirements
 
 - Neovim 0.10+ (uses `vim.system` for binary-safe GPG I/O)
-- GPG installed and configured with a default key
+- GnuPG 2.1.12+ installed and configured with a default key
+- Optional: [1Password CLI](https://developer.1password.com/docs/cli/) (`op`) to supply the passphrase
 
 ## Installation
 
@@ -41,6 +42,15 @@ require("gpg").setup({
   --   "toast"   - a transient vim.notify message
   --   "none"    - nothing (errors are still reported)
   show_progress = "spinner",
+  -- How to unlock your secret key when gpg-agent doesn't already have the
+  -- passphrase cached (see "Passphrases" below)
+  passphrase = {
+    source = "prompt",   -- "prompt" | "op" | "pinentry" | function(ctx)
+    op_reference = nil,  -- e.g. "op://Private/GPG key/password"
+    op_account = nil,    -- 1Password account, if you have several
+    op_binary = "op",
+    cache_ttl = 0,       -- also keep it in Neovim memory: seconds, 0 = off, -1 = until exit
+  },
 })
 ```
 
@@ -59,6 +69,62 @@ require("gpg").setup({
   use_armor = true,
 })
 ```
+
+## Passphrases
+
+gpg.nvim never lets gpg-agent launch its own pinentry (unless you choose
+`source = "pinentry"`). A terminal pinentry (`pinentry-curses`/`pinentry-tty`,
+the Homebrew default) draws on the same terminal Neovim is using, so the two
+fight over the screen and your keystrokes.
+
+Instead, on open:
+
+1. **gpg-agent is asked first, without prompting.** If it still has the
+   passphrase cached, the file opens straight away.
+2. Otherwise the passphrase comes from `passphrase.source`:
+   - `"prompt"` (default): a masked prompt in Neovim's command line
+     (3 attempts).
+   - `"op"`: `op read <op_reference>` via the 1Password CLI. If that fails,
+     you get the prompt instead.
+   - a function `function(ctx) return "..." end` (`ctx.file`, `ctx.key`) for
+     any other secret store.
+   - `"pinentry"`: the old behaviour. Only use it with a GUI pinentry such
+     as `pinentry-mac`.
+3. The passphrase goes to gpg over **stdin** (`--pinentry-mode loopback
+   --passphrase-fd 0`), never on the command line. gpg-agent then caches it,
+   so later `nvim file.gpg` runs open without asking until the agent's cache
+   expires.
+
+### Open files without ever typing the passphrase
+
+```lua
+require("gpg").setup({
+  passphrase = {
+    source = "op",
+    op_reference = "op://Private/GPG key/password",
+  },
+})
+```
+
+Turn on 1Password's app integration (*Settings → Developer → Integrate with
+1Password CLI*) so `op` unlocks with Touch ID. A terminal `op signin` can't
+work from inside Neovim.
+
+### Caching
+
+Caching is done by gpg-agent, which keeps passphrases only in its own
+protected memory, shared by every `nvim` process. Two settings in
+`~/.gnupg/gpg-agent.conf` control how long it remembers them:
+
+```
+default-cache-ttl 28800   # forget 8h after last use
+max-cache-ttl 86400       # forget 24h after it was entered, regardless
+```
+
+Then run `gpgconf --reload gpg-agent`. `passphrase.cache_ttl` also keeps the
+passphrase in Neovim's memory (useful when gpg-agent's TTL is short). To
+forget it, run `:GpgClearCache` (Neovim only) or `:GpgClearCache!` (also
+flushes gpg-agent).
 
 ## Progress
 
@@ -138,7 +204,12 @@ What the plugin does to keep plaintext off disk:
 - Writes are **atomic** and the encrypted file is created `0600` from the
   start (never briefly world-readable)
 - **Failed decryption locks the buffer** (`nomodifiable`) and blocks writes,
-  so a wrong key or corrupted file can never be overwritten with garbage
+  so a wrong key or corrupted file can never be overwritten with garbage.
+  Writes are also refused **while decryption is still running** (e.g. while
+  you are being asked for the passphrase), since the buffer is empty then
+- The passphrase is passed to gpg on **stdin**, never in argv or the
+  environment. It is held in Neovim memory only if you set
+  `passphrase.cache_ttl`
 - **System clipboard** is disabled inside encrypted buffers by default
   (`allow_clipboard = false`) so yanks do not leak decrypted text to the OS
   clipboard; set `allow_clipboard = true` to opt out
